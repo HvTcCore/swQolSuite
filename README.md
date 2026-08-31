@@ -54,6 +54,18 @@ The patches are set up so they should usually continue to work after game update
 If after an update any patches fail, you should just get an error in the error window and the failing tweak will be disabled until it is updated to work again.
 
 # Features
+
+## Electrical Wiring
+
+Smart Source, manual/automatic Grid Anchors, cross-grid protection, named Source
+Lock slots, conservative cleanup, and previewed grid rewiring
+are available in the Electrical Logic subtab.
+See [Electrical Wiring usage and safety limits](docs/electrical-wiring.md).
+
+[Connection History](docs/connection-history.md) adds shared Undo/Redo for vehicle
+Logic connections, including ropes, using buttons and Ctrl+Z / Ctrl+Y. It is
+session-only, bounded, and separate from the native block history outside Logic.
+
 See [Tweaks & Settings](https://github.com/HvTcCore/swQolSuite/wiki/Tweaks-&-Settings) **[unofficial wiki]**
 
 ## Licenses

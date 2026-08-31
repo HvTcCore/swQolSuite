@@ -7,6 +7,7 @@ pub mod toggle;
 
 pub trait SettingUntyped {
     fn render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()>;
+    fn constant_render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()>;
     fn reset_to_default(&mut self) -> anyhow::Result<()>;
     fn reset_to_vanilla(&mut self) -> anyhow::Result<()>;
     fn load_config(&mut self, value: &toml::value::Table) -> anyhow::Result<()>;
@@ -41,6 +42,10 @@ impl<T: Copy> Setting<T> {
 }
 
 impl<T: Copy + PartialEq + Serialize + for<'a> Deserialize<'a>> SettingUntyped for Setting<T> {
+    fn constant_render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
+        self.inner.constant_render(&mut self.value, ui)
+    }
+
     fn render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
         self.inner.render(&mut self.value, &self.defaults, ui)
     }
@@ -74,6 +79,9 @@ impl<T: Copy + PartialEq + Serialize + for<'a> Deserialize<'a>> SettingUntyped f
 
 pub trait SettingImpl<T> {
     fn set(&mut self, value: T) -> anyhow::Result<()>;
+    fn constant_render(&mut self, _value: &mut T, _ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn render(
         &mut self,
         _value: &mut T,

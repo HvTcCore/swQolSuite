@@ -18,6 +18,10 @@ path = "src/main.rs"
 [profile.dev]
 opt-level = 1
 
+[features]
+# Local diagnostic files only; not enabled in normal builds.
+electrical-dev-log = []
+
 [dependencies]
 hudhook = { version = "0.7.1", default-features = false, features = ["opengl3", "inject"] }
 anyhow = "1.0.86"
@@ -28,7 +32,7 @@ num-traits = "0.2"
 itertools = "0.13"
 figment = { version = "0.10", features = ["toml"] }
 toml = "0.8"
-serde = "1.0"
+serde = { version = "1.0", features = ["derive"] }
 memory-layout = "0.3"
 winapi = { version = "0.3", features = [
     "winnt",

@@ -30,6 +30,8 @@ impl<'b, 'r> ToggleBuilder<'b, 'r> {
                 detours: vec![],
                 value_changed_listeners: vec![],
                 disabled_predicate: None,
+                hotkey: None,
+                hotkey_predicate: None,
             },
         }
     }
@@ -73,6 +75,17 @@ impl<'b, 'r> ToggleBuilder<'b, 'r> {
         self
     }
 
+    #[must_use]
+    pub fn hotkey(
+        mut self,
+        key: hudhook::imgui::Key,
+        enabled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.toggle.hotkey = Some(key);
+        self.toggle.hotkey_predicate = Some(Box::new(enabled));
+        self
+    }
+
     /// Grey out / disable the toggle when `predicate` returns `true`.
     #[must_use]
     pub fn disabled_when(mut self, predicate: impl Fn() -> bool + Send + Sync + 'static) -> Self {
@@ -93,9 +106,38 @@ pub struct Toggle {
     detours: Vec<(Box<dyn DetourUntyped + Send + Sync>, bool)>,
     value_changed_listeners: Vec<Box<dyn FnMut(bool) + Send + Sync>>,
     disabled_predicate: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    hotkey: Option<hudhook::imgui::Key>,
+    hotkey_predicate: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl SettingImpl<bool> for Toggle {
+    fn constant_render(&mut self, value: &mut bool, ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
+        let io = ui.io();
+        if let Some(key) = self.hotkey {
+            if !io.want_text_input
+                && !io.key_ctrl
+                && !io.key_shift
+                && !io.key_alt
+                && !io.key_super
+                && !self
+                    .disabled_predicate
+                    .as_ref()
+                    .is_some_and(|predicate| predicate())
+                && self
+                    .hotkey_predicate
+                    .as_ref()
+                    .is_some_and(|predicate| predicate())
+                && ui.is_key_pressed_no_repeat(key)
+            {
+                // Mutate the setting's own value: checkbox, hotkey and Save Config
+                // share one state rather than maintaining an out-of-sync copy.
+                *value = !*value;
+                self.set(*value)?;
+            }
+        }
+        Ok(())
+    }
+
     fn set(&mut self, value: bool) -> anyhow::Result<()> {
         for (injection, invert) in &mut self.injections {
             #[allow(clippy::collapsible_else_if)]
@@ -166,5 +208,50 @@ impl SettingImpl<bool> for Toggle {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tweaks::settings::SettingUntyped;
+    use hudhook::imgui::{Context, Key};
+
+    #[test]
+    fn hotkey_is_edge_triggered_and_updates_saved_checkbox_state() {
+        let mut context = Context::create();
+        context.set_ini_filename(None);
+        context.io_mut().display_size = [800., 600.];
+        context.io_mut().delta_time = 1. / 60.;
+        context.fonts().build_rgba32_texture();
+        let toggle = Toggle {
+            label: "Test".into(),
+            tooltip: String::new(),
+            injections: Vec::new(),
+            detours: Vec::new(),
+            value_changed_listeners: Vec::new(),
+            disabled_predicate: None,
+            hotkey: Some(Key::F6),
+            hotkey_predicate: Some(Box::new(|| true)),
+        };
+        let mut setting = Setting::new(toggle, Defaults::new(true, false), Some("enabled".into()));
+        for (down, expected) in [
+            (false, true),
+            (true, false),
+            (true, false),
+            (false, false),
+            (true, true),
+        ] {
+            context.io_mut().add_key_event(Key::F6, down);
+            setting.constant_render(context.frame()).unwrap();
+            context.render();
+            let mut table = toml::value::Table::new();
+            setting.save_config(&mut table).unwrap();
+            assert_eq!(table["enabled"].as_bool(), Some(expected));
+        }
+        setting.reset_to_vanilla().unwrap();
+        let mut table = toml::value::Table::new();
+        setting.save_config(&mut table).unwrap();
+        assert_eq!(table["enabled"].as_bool(), Some(false));
     }
 }

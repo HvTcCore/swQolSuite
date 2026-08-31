@@ -22,6 +22,7 @@ pub mod microcontroller_size;
 pub mod multithreaded_loading;
 pub mod property_editor;
 pub mod settings;
+pub mod source_lock;
 pub mod transform_edit;
 
 pub trait TweakConfig {
@@ -51,6 +52,10 @@ pub trait Tweak {
 
     fn constant_render(&mut self, _ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    fn is_visible(&self) -> bool {
+        true
     }
 
     fn reset_to_default(&mut self) {}
@@ -129,6 +134,11 @@ impl TweakWrapper {
         &self.title
     }
 
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.inner.is_visible()
+    }
+
     pub fn render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
         for t in &mut self.settings {
             t.render(ui)?;
@@ -147,6 +157,9 @@ impl TweakWrapper {
     }
 
     pub fn constant_render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
+        for setting in &mut self.settings {
+            setting.constant_render(ui)?;
+        }
         self.inner.constant_render(ui)
     }
 

@@ -28,6 +28,7 @@ use tweaks::map_lag::MapLagTweak;
 use tweaks::microcontroller_size::MicrocontrollerSizeTweak;
 use tweaks::multithreaded_loading::MultithreadedLoadingTweak;
 use tweaks::property_editor::PropertyEditorTweak;
+use tweaks::source_lock::{ConnectionHistoryTweak, SourceLockTweak};
 use tweaks::transform_edit::TransformEditTweak;
 use tweaks::{Tweak, TweakConfig, TweakWrapper};
 use windows::Win32::Foundation::HINSTANCE;
@@ -101,6 +102,8 @@ impl MainHud {
                 this.add_tweak::<FullscreenTweak>(&process.region);
                 this.add_tweak::<DevModeTweak>(&process.region);
                 this.add_tweak::<TransformEditTweak>(&process.region);
+                this.add_tweak::<SourceLockTweak>(&process.region);
+                this.add_tweak::<ConnectionHistoryTweak>(&process.region);
             },
             Err(err) => this.errors.entry("Process".to_owned()).or_default().push(err),
         }
@@ -305,6 +308,7 @@ impl ImguiRenderLoop for MainHud {
                     .tweaks
                     .iter_mut()
                     .enumerate()
+                    .filter(|(_, (tw, _))| tw.is_visible())
                     .map(|(i, (tw, _))| (tw.category().clone(), i))
                     .into_group_map();
 
