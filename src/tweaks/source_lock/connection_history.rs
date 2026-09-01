@@ -27,6 +27,10 @@ static HISTORY_EDITOR: AtomicUsize = AtomicUsize::new(0);
 static INPUT_OWNER: Mutex<(usize, u32)> = Mutex::new((0, 0));
 static WAS_LOGIC: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static TOOLBAR_SUPPORTED: AtomicU8 = AtomicU8::new(0);

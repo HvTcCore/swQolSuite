@@ -28,7 +28,9 @@ use tweaks::map_lag::MapLagTweak;
 use tweaks::microcontroller_size::MicrocontrollerSizeTweak;
 use tweaks::multithreaded_loading::MultithreadedLoadingTweak;
 use tweaks::property_editor::PropertyEditorTweak;
-use tweaks::source_lock::{ConnectionHistoryTweak, SourceLockTweak};
+use tweaks::source_lock::{
+    logic_filter_window_open, ConnectionHistoryTweak, LogicNodeFilterTweak, SourceLockTweak,
+};
 use tweaks::transform_edit::TransformEditTweak;
 use tweaks::{Tweak, TweakConfig, TweakWrapper};
 use windows::Win32::Foundation::HINSTANCE;
@@ -104,6 +106,7 @@ impl MainHud {
                 this.add_tweak::<TransformEditTweak>(&process.region);
                 this.add_tweak::<SourceLockTweak>(&process.region);
                 this.add_tweak::<ConnectionHistoryTweak>(&process.region);
+                this.add_tweak::<LogicNodeFilterTweak>(&process.region);
             },
             Err(err) => this.errors.entry("Process".to_owned()).or_default().push(err),
         }
@@ -366,7 +369,9 @@ impl ImguiRenderLoop for MainHud {
     }
 
     fn message_filter(&self, io: &Io) -> MessageFilter {
-        if self.show && (io.want_capture_keyboard || io.want_capture_mouse) {
+        if (self.show || logic_filter_window_open())
+            && (io.want_capture_keyboard || io.want_capture_mouse)
+        {
             return MessageFilter::InputKeyboard | MessageFilter::InputMouse;
         }
 

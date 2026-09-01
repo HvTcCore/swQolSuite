@@ -265,7 +265,7 @@ fn read_ring(address: usize, stride: usize, limit: usize) -> Result<Vec<usize>, 
 }
 
 /// Matches the integer, column-major port transform in the game's Logic picker.
-fn transform_port(
+pub(super) fn transform_port(
     origin: VoxelPosition,
     matrix: [i32; 9],
     local: VoxelPosition,

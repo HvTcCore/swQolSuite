@@ -39,6 +39,7 @@ winapi = { version = "0.3", features = [
     "errhandlingapi",
     "processthreadsapi",
     "handleapi",
+    "memoryapi",
     "tlhelp32",
     "sysinfoapi",
     "minwindef",

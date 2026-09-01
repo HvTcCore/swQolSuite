@@ -15,8 +15,11 @@ mod connection_history;
 mod connection_memory;
 mod editor_actions;
 mod grid_rewire;
+mod logic_node_filter;
 
 pub use connection_history::ConnectionHistoryTweak;
+pub use logic_node_filter::LogicNodeFilterTweak;
+pub(crate) use logic_node_filter::window_open_and_logic_active as logic_filter_window_open;
 
 const ENABLED_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
 const SMART_SOURCE_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
@@ -2011,11 +2014,15 @@ extern "fastcall" fn editor_logic_update_hook(
     input_state_1: i32,
     input_state_2: i32,
 ) {
+    let filter_pick_armed = logic_node_filter::note_logic_input(editor);
     connection_history::note_logic_input(editor);
     let history_halted = connection_history::halted();
-    let source_lock_enabled = ENABLED.load(Ordering::Acquire) && !history_halted;
-    let smart_source_enabled = SMART_SOURCE_ENABLED.load(Ordering::Acquire) && !history_halted;
-    let prevent_cross_grid = PREVENT_CROSS_GRID.load(Ordering::Acquire) && !history_halted;
+    let source_lock_enabled =
+        ENABLED.load(Ordering::Acquire) && !history_halted && !filter_pick_armed;
+    let smart_source_enabled =
+        SMART_SOURCE_ENABLED.load(Ordering::Acquire) && !history_halted && !filter_pick_armed;
+    let prevent_cross_grid =
+        PREVENT_CROSS_GRID.load(Ordering::Acquire) && !history_halted && !filter_pick_armed;
     let editor_address = if editor.is_null() { 0 } else { editor.addr() };
     let previous_editor = EDITOR_POINTER.swap(editor_address, Ordering::AcqRel);
     if previous_editor != editor_address {
@@ -2096,6 +2103,19 @@ extern "fastcall" fn editor_logic_update_hook(
     }
 
     connection_history::finish(history_capture);
+    if filter_pick_armed && input_state_2 == 1 {
+        // Picking a filter sample is not the start of a real wire. The native
+        // handler has already resolved the exact node and component for us.
+        if !editor.is_null() {
+            unsafe {
+                logic_node_filter::capture_pick(editor);
+                write_pointer(editor, DRAG_SOURCE_NODE_OFFSET, 0);
+            }
+        }
+        DRAG_ACTIVE.store(false, Ordering::Release);
+        clear_smart_drag_source();
+        return;
+    }
     if input_state_2 == 0 {
         clear_smart_drag_source();
     }
