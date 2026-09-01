@@ -17,6 +17,7 @@ pub mod editor_placement;
 pub mod editor_show_hidden;
 pub mod fast_loading_animations;
 pub mod fullscreen;
+pub mod logic_node_filter;
 pub mod map_lag;
 pub mod microcontroller_size;
 pub mod multithreaded_loading;
@@ -51,6 +52,14 @@ pub trait Tweak {
 
     fn constant_render(&mut self, _ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Whether this tweak belongs in the main settings window right now.
+    ///
+    /// Tweaks with a separate window may still render through `constant_render`
+    /// while their main settings entry is hidden.
+    fn is_visible(&self) -> bool {
+        true
     }
 
     fn reset_to_default(&mut self) {}
@@ -127,6 +136,11 @@ impl TweakWrapper {
     #[must_use]
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.inner.is_visible()
     }
 
     pub fn render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {

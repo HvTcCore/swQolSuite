@@ -24,6 +24,7 @@ use tweaks::editor_placement::EditorPlacementTweak;
 use tweaks::editor_show_hidden::ShowHiddenComponents;
 use tweaks::fast_loading_animations::FastLoadingAnimationsTweak;
 use tweaks::fullscreen::FullscreenTweak;
+use tweaks::logic_node_filter::{logic_filter_window_open, LogicNodeFilterTweak};
 use tweaks::map_lag::MapLagTweak;
 use tweaks::microcontroller_size::MicrocontrollerSizeTweak;
 use tweaks::multithreaded_loading::MultithreadedLoadingTweak;
@@ -101,6 +102,7 @@ impl MainHud {
                 this.add_tweak::<FullscreenTweak>(&process.region);
                 this.add_tweak::<DevModeTweak>(&process.region);
                 this.add_tweak::<TransformEditTweak>(&process.region);
+                this.add_tweak::<LogicNodeFilterTweak>(&process.region);
             },
             Err(err) => this.errors.entry("Process".to_owned()).or_default().push(err),
         }
@@ -305,6 +307,7 @@ impl ImguiRenderLoop for MainHud {
                     .tweaks
                     .iter_mut()
                     .enumerate()
+                    .filter(|(_, (tw, _))| tw.is_visible())
                     .map(|(i, (tw, _))| (tw.category().clone(), i))
                     .into_group_map();
 
@@ -362,7 +365,9 @@ impl ImguiRenderLoop for MainHud {
     }
 
     fn message_filter(&self, io: &Io) -> MessageFilter {
-        if self.show && (io.want_capture_keyboard || io.want_capture_mouse) {
+        if (self.show || logic_filter_window_open())
+            && (io.want_capture_keyboard || io.want_capture_mouse)
+        {
             return MessageFilter::InputKeyboard | MessageFilter::InputMouse;
         }
 
