@@ -66,9 +66,81 @@ const MAX_PINNED_PARTS: usize = 32;
 const RENDER_GATE_LENGTH: usize = 34;
 const HIT_GATE_LENGTH: usize = 37;
 const MAIN_WIRE_GATE_LENGTH: usize = 22;
-const MAIN_WIRE_SKIP_FROM_GATE: usize = 0x16a;
 const WIRE_GATE_LENGTH: usize = 18;
-const WIRE_SKIP_FROM_GATE: usize = 0x272;
+
+fn relative_target(instruction: usize, length: usize, displacement: i32) -> Option<usize> {
+    instruction
+        .checked_add(length)?
+        .checked_add_signed(displacement as isize)
+}
+
+fn branch_target(
+    region: &memory_rs::internal::memory_region::MemoryRegion,
+    address: usize,
+    opcode: &[u8],
+) -> anyhow::Result<usize> {
+    let length = opcode.len() + 4;
+    let end = region
+        .start_address
+        .checked_add(region.size)
+        .context("code region overflow")?;
+    anyhow::ensure!(
+        address >= region.start_address && address.checked_add(6).is_some_and(|a| a <= end),
+        "branch outside code region"
+    );
+    let bytes = read_bytes::<6>(address).context("reading native branch")?;
+    anyhow::ensure!(bytes.starts_with(opcode), "unexpected native branch opcode");
+    let displacement = read_i32(&bytes, opcode.len()).context("reading branch displacement")?;
+    let target =
+        relative_target(address, length, displacement).context("branch target overflow")?;
+    anyhow::ensure!(
+        target >= region.start_address && target < end,
+        "branch target outside code region"
+    );
+    Ok(target)
+}
+
+fn node_gate_target(
+    region: &memory_rs::internal::memory_region::MemoryRegion,
+    address: usize,
+    length: usize,
+) -> anyhow::Result<usize> {
+    let first = branch_target(region, address + length - 14, &[0x0f, 0x84])?;
+    let second = branch_target(region, address + length - 6, &[0x0f, 0x84])?;
+    anyhow::ensure!(
+        first == second && first > address + length,
+        "inconsistent node gate branches"
+    );
+    Ok(first)
+}
+
+fn wire_gate_target(
+    region: &memory_rs::internal::memory_region::MemoryRegion,
+    address: usize,
+) -> anyhow::Result<usize> {
+    // Locate the loop increment and verify its back edge instead of fixing
+    // the distance from the wire gate to the end of the drawing code.
+    #[rustfmt::skip]
+    let wire_next_pattern = generate_aob_pattern![
+        0x49, 0x8b, 0xcf, 0xe8, _, _, _, _,
+        0xff, 0xc3, 0xf3, 0x44, 0x0f, 0x10, 0x25, _, _, _, _,
+        0xe9, _, _, _, _
+    ];
+    let draw_end = region
+        .scan_aob_single(&wire_next_pattern)
+        .context("finding Logic-wire loop increment")?;
+    let hidden = draw_end + 8; // skip mov rcx,r15; call draw_wire
+    let loop_start = branch_target(region, hidden + 11, &[0xe9])?;
+    anyhow::ensure!(
+        hidden > address + WIRE_GATE_LENGTH
+            && loop_start < address
+            && read_bytes::<2>(loop_start) == Some([0x3b, 0xdf])
+            && branch_target(region, loop_start + 2, &[0x0f, 0x84])?
+                == draw_end + wire_next_pattern.size,
+        "inconsistent Logic-wire loop branches"
+    );
+    Ok(hidden)
+}
 
 #[rustfmt::skip]
 const WIRE_GATE_ORIGINAL: [u8; WIRE_GATE_LENGTH] = [
@@ -987,14 +1059,15 @@ fn install_editor_detour(
         .set(unsafe { std::mem::transmute::<usize, ComponentLookupFn>(component_lookup_address) })
         .map_err(|_| anyhow::anyhow!("component lookup function was already initialized"))?;
 
+    // The frame-base displacement distinguishes otherwise identical prologues.
     #[rustfmt::skip]
     let editor_logic_update_pattern = generate_aob_pattern![
         0x48, 0x8b, 0xc4,
         0x55, 0x53, 0x56, 0x57,
         0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
         0x48, 0x8d, 0xa8, 0xb8, 0xfb, 0xff, 0xff,
-        0x48, 0x81, 0xec, 0x08, 0x05, 0x00, 0x00,
-        0x0f, 0x29, 0x70, 0xa8
+        0x48, 0x81, 0xec, _, _, _, _,
+        0x0f, 0x29, 0x70, _
     ];
     let editor_logic_update_address = builder
         .region
@@ -1220,34 +1293,34 @@ impl TweakConfig for LogicNodeFilterTweak {
 }
 
 impl Tweak for LogicNodeFilterTweak {
+    #[allow(clippy::too_many_lines)]
     fn new(builder: &mut crate::tweaks::TweakBuilder) -> anyhow::Result<Self> {
         builder.set_category(Some("Editor"));
         reset_session();
         ENABLED.store(false, Ordering::Release);
         WIRE_MODE.store(DEFAULT_WIRE_MODE, Ordering::Release);
-        let editor_logic_update_detour = install_editor_detour(builder)?;
 
         #[rustfmt::skip]
         let render_pattern = generate_aob_pattern![
             0x41, 0x8b, 0x4e, 0x34, 0x41, 0x8b, 0xd4, 0xd3, 0xe2,
             0x8d, 0x41, 0xfe, 0x83, 0xf8, 0x01, 0x0f, 0x97, 0xc0,
-            0x23, 0xd3, 0x0f, 0x84, 0xe0, 0x13, 0x00, 0x00,
-            0x84, 0xc0, 0x0f, 0x84, 0xd8, 0x13, 0x00, 0x00
+            0x23, 0xd3, 0x0f, 0x84, _, _, _, _,
+            0x84, 0xc0, 0x0f, 0x84, _, _, _, _
         ];
         #[rustfmt::skip]
         let hit_pattern = generate_aob_pattern![
             0x44, 0x8b, 0x5e, 0x34, 0x41, 0x8b, 0xcb, 0x8b, 0xd7,
             0xd3, 0xe2, 0x41, 0x8d, 0x43, 0xfe, 0x83, 0xf8, 0x01,
             0x0f, 0x97, 0xc0, 0x23, 0xd3,
-            0x0f, 0x84, 0x41, 0x05, 0x00, 0x00,
-            0x84, 0xc0, 0x0f, 0x84, 0x39, 0x05, 0x00, 0x00
+            0x0f, 0x84, _, _, _, _,
+            0x84, 0xc0, 0x0f, 0x84, _, _, _, _
         ];
         #[rustfmt::skip]
         let main_wire_pattern = generate_aob_pattern![
             0x49, 0x8b, 0x87, 0x60, 0x0b, 0x00, 0x00,
             0x48, 0x85, 0xc0, 0x74, 0x0a,
             0x44, 0x3b, 0x70, 0x34,
-            0x0f, 0x85, 0x54, 0x01, 0x00, 0x00
+            0x0f, 0x85, _, _, _, _
         ];
         #[rustfmt::skip]
         let wire_pattern = generate_aob_pattern![
@@ -1273,23 +1346,38 @@ impl Tweak for LogicNodeFilterTweak {
             .scan_aob_single(&wire_pattern)
             .context("finding Logic-wire drawing gate")?;
 
+        let render_hidden = node_gate_target(builder.region, render_address, RENDER_GATE_LENGTH)
+            .context("validating Logic-node drawing branches")?;
+        let hit_hidden = node_gate_target(builder.region, hit_address, HIT_GATE_LENGTH)
+            .context("validating Logic-node click branches")?;
+        let main_wire_hidden = branch_target(
+            builder.region,
+            main_wire_address + MAIN_WIRE_GATE_LENGTH - 6,
+            &[0x0f, 0x85],
+        )?;
+        anyhow::ensure!(
+            main_wire_hidden > main_wire_address + MAIN_WIRE_GATE_LENGTH,
+            "invalid main wire continuation"
+        );
+        let wire_hidden = wire_gate_target(builder.region, wire_address)?;
+
         let render_bridge = ExecutableCode::new(&bridge_code(
             GateRegisters::Render,
             render_address + RENDER_GATE_LENGTH,
-            render_address + 0x13fa,
+            render_hidden,
         ))?;
         let hit_bridge = ExecutableCode::new(&bridge_code(
             GateRegisters::HitTest,
             hit_address + HIT_GATE_LENGTH,
-            hit_address + 0x55e,
+            hit_hidden,
         ))?;
         let main_wire_bridge = ExecutableCode::new(&main_wire_bridge_code(
             main_wire_address + MAIN_WIRE_GATE_LENGTH,
-            main_wire_address + MAIN_WIRE_SKIP_FROM_GATE,
+            main_wire_hidden,
         ))?;
         let wire_bridge = ExecutableCode::new(&wire_bridge_code(
             wire_address + WIRE_GATE_LENGTH,
-            wire_address + WIRE_SKIP_FROM_GATE,
+            wire_hidden,
         ))?;
         let render_gate = Injection::new(
             render_address,
@@ -1304,6 +1392,9 @@ impl Tweak for LogicNodeFilterTweak {
             wire_address,
             gate_patch(wire_bridge.address, WIRE_GATE_LENGTH),
         );
+
+        // Finish gate validation before enabling the editor hook.
+        let editor_logic_update_detour = install_editor_detour(builder)?;
 
         Ok(Self {
             editor_logic_update_detour,
@@ -1552,6 +1643,55 @@ mod tests {
         assert_eq!(next_wire_mode(WIRES_FILTERED), WIRES_CONTEXT);
         assert_eq!(next_wire_mode(WIRES_CONTEXT), WIRES_ALL);
         assert_eq!(next_wire_mode(WIRES_ALL), WIRES_FILTERED);
+    }
+
+    #[test]
+    fn relative_branches_handle_signed_offsets_and_overflow() {
+        assert_eq!(relative_target(0x1000, 6, 0x120), Some(0x1126));
+        assert_eq!(relative_target(0x1000, 5, -0x105), Some(0xf00));
+        assert_eq!(relative_target(usize::MAX, 6, 0), None);
+        assert_eq!(relative_target(0, 5, -6), None);
+    }
+
+    #[test]
+    fn node_branches_follow_changed_distances_and_reject_inconsistent_targets() {
+        let mut code = [0_u8; 256];
+        let address = code.as_ptr() as usize;
+        let region =
+            memory_rs::internal::memory_region::MemoryRegion::new(address, code.len(), true)
+                .unwrap();
+        for length in [RENDER_GATE_LENGTH, HIT_GATE_LENGTH] {
+            for target in [128, 192] {
+                for offset in [length - 14, length - 6] {
+                    code[offset..offset + 2].copy_from_slice(&[0x0f, 0x84]);
+                    let displacement = i32::try_from(target - offset - 6).unwrap();
+                    code[offset + 2..offset + 6].copy_from_slice(&displacement.to_le_bytes());
+                }
+                assert_eq!(
+                    node_gate_target(&region, address, length).unwrap(),
+                    address + target
+                );
+            }
+            code[length - 4] += 1;
+            assert!(node_gate_target(&region, address, length).is_err());
+            code[length - 6] = 0x90;
+            assert!(node_gate_target(&region, address, length).is_err());
+        }
+    }
+
+    #[test]
+    fn native_branches_reject_out_of_region_targets() {
+        let mut code = [0_u8; 32];
+        code[..2].copy_from_slice(&[0x0f, 0x85]);
+        code[2..6].copy_from_slice(&100_i32.to_le_bytes());
+        let address = code.as_ptr() as usize;
+        let region =
+            memory_rs::internal::memory_region::MemoryRegion::new(address, code.len(), true)
+                .unwrap();
+        assert!(branch_target(&region, address, &[0x0f, 0x85]).is_err());
+        code[2..6].copy_from_slice(&(-100_i32).to_le_bytes());
+        assert!(branch_target(&region, address, &[0x0f, 0x85]).is_err());
+        assert!(branch_target(&region, address + 30, &[0xe9]).is_err());
     }
 
     #[test]
