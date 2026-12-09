@@ -21,9 +21,10 @@ impl Tweak for DevModeTweak {
             // dev id check
             generate_aob_pattern![
                 0x48, 0x39, 0x34, 0xd0, // CMP        qword ptr [RAX + RDX*0x8],RSI
-                0x74, _                 // JZ
+                0x74, _,                // JE
+                0xff, 0xc3              // ebx        required for 1.15.28
             ],
-            // replace the JZ with JNZ
+            // replace the JE with JNE
             vec![0x75],
             InjectAt::StartOffset(4),
         ).context("Error finding dev mode addr")?;

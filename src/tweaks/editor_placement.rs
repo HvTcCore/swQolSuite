@@ -25,12 +25,10 @@ impl Tweak for EditorPlacementTweak {
         let disable_support_check_inject = builder.injection(
             // The start of the function that determines if a component placement has support
             generate_aob_pattern![
-                0x4c, 0x8b, 0xdc,                        // MOV      R11,RSP
-                0x49, 0x89, 0x5b, 0x10,                  // MOV      qword ptr [R11 + local_res10],RBX
-                0x49, 0x89, 0x6b, 0x18,                  // MOV      qword ptr [R11 + local_res18],RBP
+                0x48, 0x89, 0x5c, 0x24, 0x18,            // MOV      [RSP + local_res18],RBX
+                0x55,                                    // PUSH     RBP
                 0x56,                                    // PUSH     RSI
                 0x57,                                    // PUSH     RDI
-                0x41, 0x54,                              // PUSH     R12
                 0x41, 0x56,                              // PUSH     R14
                 0x41, 0x57,                              // PUSH     R15
                 0x48, 0x81, 0xec, 0xb0, 0x00, 0x00, 0x00 // SUB      RSP,0xb0
@@ -39,6 +37,8 @@ impl Tweak for EditorPlacementTweak {
             vec![
                 0xB0, 0x01, // MOV  al,01
                 0xC3,       // RET
+                0x90,       // NOP
+                0x90        // NOP
             ],
             InjectAt::Start,
         ).context("Error finding placement support check function")?;
