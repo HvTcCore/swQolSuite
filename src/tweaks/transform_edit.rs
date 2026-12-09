@@ -166,7 +166,7 @@ impl Tweak for TransformEditTweak {
                 0xe8, _, _, _, _,                     // CALL       _
                 0xf6, 0xc3, 0x01,                     // TEST       BL,0x1
                 0x74, _,                              // JZ         _
-                0xba, 0xf8, 0x9c, 0x00, 0x00          // MOV        param_2,0x9cf0 on =>1.15.8
+                0xba, 0xf8, 0x03, 0x00, 0x00          // MOV        param_2,0x03f0 on =>1.15.28
             ];
             let editor_destructor_fn_addr = builder
                 .region
@@ -233,7 +233,7 @@ impl Tweak for TransformEditTweak {
             0x48, 0x8b, 0x12,            // MOV        RDX,qword ptr [RDX]
             0x48, 0x8b, 0xce,            // MOV        RCX,RSI                      (RSI = editor)
             0xe8, _, _, _, _,            // CALL       set_placing_component
-            0x48, 0x8b, 0x4c, 0x24, 0x68 // MOV        RCX,qword ptr [RSP + 0x68]
+            0x48, 0x8b, 0x4d, 0x88       // MOV        RCX,qword ptr [RBP - 0x78]
         ];
 
         #[rustfmt::skip]
@@ -247,7 +247,7 @@ impl Tweak for TransformEditTweak {
                     ];
                     inject.extend_from_slice(&(hook_ctrl_click as usize).to_le_bytes());
                     inject.extend_from_slice(&[0xff, 0xd0]); // CALL RAX
-                    inject.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x68]); // MOV RCX,[RSP+0x68]
+                    inject.extend_from_slice(&[0x48, 0x8b, 0x4d, 0x88]); // MOV RCX,[RBP-0x78]
                     // pad with NOP
                     inject.resize(memory_pattern.size, 0x90);
                     inject
@@ -257,12 +257,13 @@ impl Tweak for TransformEditTweak {
             .context("Error finding ctrl click addr")?;
 
         unsafe {
+            let call_addr =
+                hook_ctrl_click_injection.entry_point + memory_pattern.size - 9;
+
             let set_placing_component_fn_addr =
-                (hook_ctrl_click_injection.entry_point + memory_pattern.size - 5)
-                    .wrapping_add_signed(
-                        *((hook_ctrl_click_injection.entry_point + memory_pattern.size - 5 - 4)
-                            as *const i32) as isize,
-                    );
+                (call_addr + 5).wrapping_add_signed(
+                    std::ptr::read_unaligned((call_addr + 1) as *const i32) as isize,
+                );
 
             SET_PLACING_COMPONENT_FN = Some(std::mem::transmute::<usize, SetPlacingComponentFn>(
                 set_placing_component_fn_addr,

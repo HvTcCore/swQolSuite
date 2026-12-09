@@ -113,7 +113,8 @@ impl Tweak for MultithreadedLoadingTweak {
             #[rustfmt::skip]
             #[allow(unused_parens)]
             let load_save_fn_addr = builder.region.scan_aob_single(&generate_aob_pattern![
-                _, 0x89, 0x5c, _, 0x18,                           // MOV        qword ptr [RSP + 0x18],RBX
+                _, 0x89, 0x5c, _, 0x20,                           // MOV        qword ptr [RSP + 0x20],RBX
+                _, 0x89, 0x44, _, 0x18,                           // MOV        qword ptr [RSP + 0x18],R8   on 1.15.28
                 _, 0x89, 0x54, _, 0x10,                           // MOV        qword ptr [RSP + 0x10],RDX
                 _,                                                // PUSH       _
                 _,                                                // PUSH       _
