@@ -1,6 +1,9 @@
 use std::{
     arch::asm,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicPtr, Ordering},
+        Mutex,
+    },
 };
 
 use anyhow::Context;
@@ -17,17 +20,26 @@ use super::{Defaults, InjectAt, MemoryRegionExt, Tweak, TweakConfig};
 
 const EDIT_TRANSFORM_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
 const SHIFT_COPY_TRANSFORM_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
+const CTRL_CLICK_EDIT_DEFAULTS: Defaults<bool> = Defaults::new(false, false);
 
 type UpdateQuaternionFn = extern "fastcall" fn(*mut Transform);
 type EditorDestructorFn = extern "fastcall" fn(*mut GameStateEditor, *mut ());
 type SetPlacingComponentFn = extern "fastcall" fn(*mut GameStateEditor, *mut ());
+type RebuildBodyMeshesFn = extern "fastcall" fn(*mut (), *mut (), u8);
 
 static mut UPDATE_QUATERNION_FN: Option<UpdateQuaternionFn> = None;
 static mut EDITOR_DESTRUCTOR_FN: Option<EditorDestructorFn> = None;
 static mut SET_PLACING_COMPONENT_FN: Option<SetPlacingComponentFn> = None;
+static mut REBUILD_BODY_MESHES_FN: Option<RebuildBodyMeshesFn> = None;
 
 static mut TRANSFORM: Option<*mut Transform> = None;
+static EDITED_COMPONENT: AtomicPtr<ComponentBase> = AtomicPtr::new(std::ptr::null_mut());
+// Serialize rebuilds and keep the last valid argument set together.
+static LAST_REBUILD_ARGS: Mutex<Option<(usize, usize, u8)>> = Mutex::new(None);
+static REFRESH_BODY_MESHES: AtomicBool = AtomicBool::new(false);
 static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
+static SHIFT_COPY_ENABLED: AtomicBool = AtomicBool::new(SHIFT_COPY_TRANSFORM_DEFAULTS.default);
+static CTRL_CLICK_EDIT_ENABLED: AtomicBool = AtomicBool::new(CTRL_CLICK_EDIT_DEFAULTS.default);
 static FORCE_UPDATE_NEXT_TICK: AtomicBool = AtomicBool::new(false);
 static DISABLE_NEXT_TICK: AtomicBool = AtomicBool::new(false);
 
@@ -37,8 +49,36 @@ static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
 
 // Whether "Placement Transform Editing" is enabled. "Shift Copies Transform" depends
 // on it (it sets TRANSFORM and handles non-orthonormal matrices), so its toggle is
-// greyed out when this is off. Initialised to the Placement tweak's default.
+// greyed out when this is off. "Component Transform Capture" also depends on it.
+// Initialised to the Placement tweak's default.
 static PLACEMENT_EDITING_ENABLED: AtomicBool = AtomicBool::new(EDIT_TRANSFORM_DEFAULTS.default);
+
+fn clear_capture() {
+    EDITED_COMPONENT.store(std::ptr::null_mut(), Ordering::Release);
+}
+
+fn clear_rebuild_args() {
+    *LAST_REBUILD_ARGS.lock().unwrap() = None;
+    REFRESH_BODY_MESHES.store(false, Ordering::Release);
+}
+
+fn refresh_body_meshes() -> bool {
+    let args = LAST_REBUILD_ARGS.lock().unwrap();
+    let Some((vehicle, context, flag)) = *args else {
+        return false;
+    };
+    if vehicle == 0 || context == 0 {
+        return false;
+    }
+    unsafe {
+        REBUILD_BODY_MESHES_FN.unwrap_unchecked()(
+            vehicle as *mut (),
+            context as *mut (),
+            flag,
+        );
+    }
+    true
+}
 
 pub struct TransformEditTweak {
     disable_quaternion_slerp: bool,
@@ -148,9 +188,13 @@ impl Tweak for TransformEditTweak {
             ) {
                 unsafe {
                     TRANSFORM = None;
+                    clear_capture();
+                    clear_rebuild_args();
+                    PENDING_APPLY.store(false, Ordering::Release);
                     let editor_destructor: EditorDestructorFn =
                         EDITOR_DESTRUCTOR_FN.unwrap_unchecked();
                     editor_destructor(editor, param_2);
+                    clear_rebuild_args();
                 }
             }
 
@@ -256,25 +300,95 @@ impl Tweak for TransformEditTweak {
             )
             .context("Error finding ctrl click addr")?;
 
-        unsafe {
-            let call_addr =
-                hook_ctrl_click_injection.entry_point + memory_pattern.size - 9;
+        let set_placing_component_detour = unsafe {
+            #[no_mangle]
+            extern "fastcall" fn set_placing_component_hook(
+                editor: *mut GameStateEditor,
+                component_type: *mut (),
+            ) {
+                clear_capture();
+                unsafe {
+                    SET_PLACING_COMPONENT_FN.unwrap_unchecked()(editor, component_type);
+                }
+            }
 
-            let set_placing_component_fn_addr =
-                (call_addr + 5).wrapping_add_signed(
-                    std::ptr::read_unaligned((call_addr + 1) as *const i32) as isize,
-                );
-
-            SET_PLACING_COMPONENT_FN = Some(std::mem::transmute::<usize, SetPlacingComponentFn>(
-                set_placing_component_fn_addr,
+            let call_addr = hook_ctrl_click_injection.entry_point + memory_pattern.size - 9;
+            let target = (call_addr + 5).wrapping_add_signed(
+                std::ptr::read_unaligned((call_addr + 1) as *const i32) as isize,
+            );
+            let det = GenericDetour::new(
+                std::mem::transmute::<usize, SetPlacingComponentFn>(target),
+                set_placing_component_hook,
+            )?;
+            SET_PLACING_COMPONENT_FN = Some(std::mem::transmute::<&(), SetPlacingComponentFn>(
+                det.trampoline(),
             ));
-        }
+            det
+        };
+
+        // The game calls this after a component is placed or deleted to rebuild the vehicle meshes.
+        #[rustfmt::skip]
+        let rebuild_body_meshes_pattern = generate_aob_pattern![
+            0x44, 0x88, 0x44, 0x24, 0x18,       // MOV      [RSP+0x18],R8B
+            0x48, 0x89, 0x54, 0x24, 0x10,       // MOV      [RSP+0x10],RDX
+            0x48, 0x89, 0x4c, 0x24, 0x08,       // MOV      [RSP+0x8],RCX
+            0x55,                               // PUSH     RBP
+			0x53,                               // PUSH     RBX
+			0x56,                               // PUSH     RSI
+			0x57,                               // PUSH     RDI
+			0x41, 0x54,                         // PUSH     r12
+			0x41, 0x55,                         // PUSH     r13
+			0x41, 0x56,                         // PUSH     r14
+			0x41, 0x57,                         // PUSH     r15
+            0x48, 0x8b, 0xec                    // MOV      RBP,RSP
+        ];
+
+        let rebuild_body_meshes_detour = unsafe {
+            #[no_mangle]
+            extern "fastcall" fn rebuild_body_meshes_hook(
+                vehicle: *mut (),
+                context: *mut (),
+                flag: u8,
+            ) {
+                clear_capture();
+
+                let mut args = LAST_REBUILD_ARGS.lock().unwrap();
+                unsafe {
+                    REBUILD_BODY_MESHES_FN.unwrap_unchecked()(vehicle, context, flag);
+                }
+                *args = Some((vehicle as usize, context as usize, flag));
+            }
+
+            let addr = builder.region.scan_aob_single(&rebuild_body_meshes_pattern)
+                .context("Error finding body mesh rebuild addr")?;
+            let det = GenericDetour::new(
+                std::mem::transmute::<usize, RebuildBodyMeshesFn>(addr),
+                rebuild_body_meshes_hook,
+            )?;
+            REBUILD_BODY_MESHES_FN = Some(std::mem::transmute::<&(), RebuildBodyMeshesFn>(
+                det.trampoline(),
+            ));
+            det
+        };
 
         builder
             .toggle("Shift Copies Transform", SHIFT_COPY_TRANSFORM_DEFAULTS)
             .tooltip("If enabled, holding Shift while using Ctrl+Click to eyedrop component will copy the component's transform.\nRequires Placement Transform Editing to be enabled.")
             .config_key("shift_copies_transform")
-            .injection(hook_ctrl_click_injection, false)
+            .on_value_changed(|enabled| SHIFT_COPY_ENABLED.store(enabled, Ordering::Release))
+            .disabled_when(|| !PLACEMENT_EDITING_ENABLED.load(Ordering::Acquire))
+            .build()?;
+
+        builder
+            .toggle("Component Transform Capture (experimental)", CTRL_CLICK_EDIT_DEFAULTS)
+            .tooltip("If enabled, Ctrl+Click an installed component to capture its transform and edit it directly.\nRequires Placement Transform Editing to be enabled.\n[Experimental feature; may be unstable]")
+            .config_key("ctrl_click_edits_transform")
+            .on_value_changed(|enabled| {
+                CTRL_CLICK_EDIT_ENABLED.store(enabled, Ordering::Release);
+                if !enabled {
+                    clear_capture();
+                }
+            })
             .disabled_when(|| !PLACEMENT_EDITING_ENABLED.load(Ordering::Acquire))
             .build()?;
 
@@ -284,9 +398,15 @@ impl Tweak for TransformEditTweak {
             .config_key("placement_transform_editing")
             .detour(update_quaternion_detour, false)
             .detour(editor_destructor_detour, false)
+            .detour(set_placing_component_detour, false)
+            .detour(rebuild_body_meshes_detour, false)
+            .injection(hook_ctrl_click_injection, false)
             .on_value_changed(|enabled| {
                 PLACEMENT_EDITING_ENABLED.store(enabled, Ordering::Release);
                 if !enabled {
+                    clear_capture();
+                    clear_rebuild_args();
+                    PENDING_APPLY.store(false, Ordering::Release);
                     FORCE_UPDATE_NEXT_TICK.store(true, Ordering::Release);
                     DISABLE_NEXT_TICK.store(true, Ordering::Release);
                 }
@@ -302,6 +422,9 @@ impl Tweak for TransformEditTweak {
 
     fn uninit(&mut self) -> anyhow::Result<()> {
         self.reset_transform();
+        clear_capture();
+        clear_rebuild_args();
+        PENDING_APPLY.store(false, Ordering::Release);
 
         Ok(())
     }
@@ -312,52 +435,58 @@ impl Tweak for TransformEditTweak {
         category: Option<&str>,
     ) -> anyhow::Result<()> {
         if category.is_none() {
-            if let Some(tr) = unsafe { TRANSFORM } {
+            let component = EDITED_COMPONENT.load(Ordering::Acquire);
+            let transform = unsafe { TRANSFORM };
+            if !component.is_null() || transform.is_some() {
                 ui.separator();
-                ui.text("Editor Placement Transform");
+                ui.text(if !component.is_null() {
+                    "Captured Component Transform"
+                } else {
+                    "Editor Placement Transform"
+                });
                 if ui.is_item_hovered() {
-                    ui.tooltip_text("These numbers represent the rotation matrix of the component being placed (same as in XML).\nYou can also increment (or hold Alt to decrement) using the Numpad (make sure NumLock is on).\nNumpad 0 resets the matrix.");
+                    ui.tooltip_text(if !component.is_null() {
+                        "These numbers represent the captured component's rotation matrix."
+                    } else {
+                        "These numbers represent the rotation matrix of the component being placed (same as in XML).\nYou can also increment (or hold Alt to decrement) using the Numpad (make sure NumLock is on).\nNumpad 0 resets the matrix."
+                    });
                 }
 
-                let mut next = unsafe { (*tr).rotation_mat3i_cur };
+                let mut next = unsafe {
+                    if !component.is_null() {
+                        (*component).matrix
+                    } else {
+                        (*transform.unwrap_unchecked()).rotation_mat3i_cur
+                    }
+                };
                 let mut changed = false;
 
-                #[allow(clippy::identity_op)]
-                for r in 0..3 {
-                    ui.set_next_item_width(80.0);
-                    if ui
-                        .input_int(format!("{}", r * 3 + 1), &mut next[r * 3 + 0])
-                        .build()
-                    {
-                        changed = true;
+                for i in 0..9 {
+                    if i % 3 != 0 {
+                        ui.same_line();
                     }
-                    ui.same_line();
                     ui.set_next_item_width(80.0);
-                    if ui
-                        .input_int(format!("{}", r * 3 + 2), &mut next[r * 3 + 1])
-                        .build()
-                    {
-                        changed = true;
-                    }
-                    ui.same_line();
-                    ui.set_next_item_width(80.0);
-                    if ui
-                        .input_int(format!("{}", r * 3 + 3), &mut next[r * 3 + 2])
-                        .build()
-                    {
+                    if ui.input_int(format!("{}", i + 1), &mut next[i]).build() {
                         changed = true;
                     }
                 }
                 if changed {
                     #[allow(clippy::cast_precision_loss)]
                     unsafe {
-                        (*tr).rotation_mat3i_cur = next;
-                        (*tr).rotation_mat3i_prev = (*tr).rotation_mat3i_cur;
-                        (*tr).rotation_mat3f_cur = next.map(|i| i as _);
+                        if !component.is_null() {
+                            (*component).matrix = next;
+                            REFRESH_BODY_MESHES.store(true, Ordering::Release);
+                        } else if let Some(tr) = transform {
+                            (*tr).rotation_mat3i_cur = next;
+                            (*tr).rotation_mat3i_prev = (*tr).rotation_mat3i_cur;
+                            (*tr).rotation_mat3f_cur = next.map(|i| i as _);
+                        }
                     }
                 }
 
-                self.check_orthonormal(&next);
+                if component.is_null() {
+                    self.check_orthonormal(&next);
+                }
             }
         }
 
@@ -365,12 +494,19 @@ impl Tweak for TransformEditTweak {
     }
 
     fn constant_render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
-        let mut update = |idx: u8, add: i32| {
-            if let Some(tr) = unsafe { TRANSFORM } {
+        let mut update = |idx: usize, add: i32| {
+            let component = EDITED_COMPONENT.load(Ordering::Acquire);
+            if !component.is_null() {
+                unsafe {
+                    (*component).matrix[idx] =
+                        (*component).matrix[idx].saturating_add(add);
+                    REFRESH_BODY_MESHES.store(true, Ordering::Release);
+                }
+            } else if let Some(tr) = unsafe { TRANSFORM } {
                 #[allow(clippy::cast_precision_loss)]
                 unsafe {
-                    (*tr).rotation_mat3i_cur[idx as usize] =
-                        (*tr).rotation_mat3i_cur[idx as usize].saturating_add(add);
+                    (*tr).rotation_mat3i_cur[idx] =
+                        (*tr).rotation_mat3i_cur[idx].saturating_add(add);
                     (*tr).rotation_mat3i_prev = (*tr).rotation_mat3i_cur;
                     (*tr).rotation_mat3f_cur = (*tr).rotation_mat3i_cur.map(|i| i as _);
                     self.check_orthonormal(&(*tr).rotation_mat3i_cur);
@@ -380,26 +516,31 @@ impl Tweak for TransformEditTweak {
 
         let add = if ui.is_key_down(Key::LeftAlt) { -1 } else { 1 };
 
-        if ui.is_key_pressed(Key::Keypad7) {
-            update(0, add);
-        } else if ui.is_key_pressed(Key::Keypad8) {
-            update(1, add);
-        } else if ui.is_key_pressed(Key::Keypad9) {
-            update(2, add);
-        } else if ui.is_key_pressed(Key::Keypad4) {
-            update(3, add);
-        } else if ui.is_key_pressed(Key::Keypad5) {
-            update(4, add);
-        } else if ui.is_key_pressed(Key::Keypad6) {
-            update(5, add);
-        } else if ui.is_key_pressed(Key::Keypad1) {
-            update(6, add);
-        } else if ui.is_key_pressed(Key::Keypad2) {
-            update(7, add);
-        } else if ui.is_key_pressed(Key::Keypad3) {
-            update(8, add);
+        if let Some(idx) = [
+            Key::Keypad7,
+            Key::Keypad8,
+            Key::Keypad9,
+            Key::Keypad4,
+            Key::Keypad5,
+            Key::Keypad6,
+            Key::Keypad1,
+            Key::Keypad2,
+            Key::Keypad3,
+        ]
+        .into_iter()
+        .position(|key| ui.is_key_pressed(key))
+        {
+            update(idx, add);
         } else if ui.is_key_pressed(Key::Keypad0) {
-            self.reset_transform();
+            let component = EDITED_COMPONENT.load(Ordering::Acquire);
+            if !component.is_null() {
+                unsafe {
+                    (*component).matrix = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+                    REFRESH_BODY_MESHES.store(true, Ordering::Release);
+                }
+            } else {
+                self.reset_transform();
+            }
         }
 
         // Apply a matrix queued by a Shift+Ctrl+Click eyedrop, using the exact same
@@ -453,6 +594,10 @@ impl Tweak for TransformEditTweak {
             unsafe {
                 TRANSFORM = None;
             }
+        }
+
+        if REFRESH_BODY_MESHES.swap(false, Ordering::AcqRel) && !refresh_body_meshes() {
+            REFRESH_BODY_MESHES.store(true, Ordering::Release);
         }
 
         SHIFT_HELD.store(ui.is_key_down(Key::LeftShift), Ordering::Release);
@@ -542,6 +687,7 @@ extern "stdcall" fn hook_ctrl_click() {
 
         #[allow(clippy::ptr_as_ptr)]
         let component_type = (*component).flip_type as *mut *mut ();
+        clear_capture();
         let set_placing_component: SetPlacingComponentFn =
             SET_PLACING_COMPONENT_FN.unwrap_unchecked();
         set_placing_component(editor, *component_type);
@@ -551,7 +697,9 @@ extern "stdcall" fn hook_ctrl_click() {
         // Placement Transform Editing (which is known to handle non-standard /
         // stretched matrices correctly), instead of poking the transform here where
         // the game's update_quaternion would orthonormalise it back to a unit block.
-        if SHIFT_HELD.load(Ordering::Acquire) {
+        if SHIFT_HELD.load(Ordering::Acquire)
+            && SHIFT_COPY_ENABLED.load(Ordering::Acquire)
+        {
             PENDING_MATRIX = (*component).matrix;
             PENDING_APPLY.store(true, Ordering::Release);
 
@@ -560,6 +708,8 @@ extern "stdcall" fn hook_ctrl_click() {
             // block). Copy that variant into the placement (editor.placing_flip_type)
             // so the ghost/placement is flipped to match.
             (*editor).placing_flip_type = (*component).flip_type;
+        } else if CTRL_CLICK_EDIT_ENABLED.load(Ordering::Acquire) {
+            EDITED_COMPONENT.store(component, Ordering::Release);
         }
 
         // RCX (= the component, used by the next game instruction) is restored by the

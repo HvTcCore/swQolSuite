@@ -261,63 +261,62 @@ impl Tweak for MicrocontrollerSizeTweak {
         // Layout offsets/AOB anchors based on CircuitButKerbin/sw-qol-suite (MIT, Copyright (c) 2024 David Mahany).
         #[rustfmt::skip]
         let designer_pattern = generate_aob_pattern![
-            0x48, 0x89, 0x5c, 0x24, 0x18,                   // MOV [RSP+18],RBX
-            0x48, 0x89, 0x54, 0x24, 0x10,                   // MOV [RSP+10],RDX
-            0x55, 0x56, 0x57,                               // PUSH RBP,RSI,RDI
-            0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // PUSH R12-R15
-            0x48, 0x8b, 0xec,                               // MOV RBP,RSP
-            0x48, 0x83, 0xec, _,                            // SUB RSP,<frame size>
-            0x49, 0x8b, 0xf8,                               // MOV RDI,R8
-            0x4c, 0x8b, 0xea,                               // MOV R13,RDX
-            0x4c, 0x8b, 0xf1,                               // MOV R14,RCX
-            0x4c, 0x8b, 0x49, 0x70,                         // MOV R9,[RCX+70]
-            0x4d, 0x85, 0xc0,                               // TEST R8,R8
-            0x74, _,                                        // JE
-            0x41, 0x8b, 0x40, 0x40                          // MOV EAX,[R8+40]
+            0x48, 0x89, 0x5c, 0x24, 0x18,                   // MOV      [RSP+18],RBX
+            0x48, 0x89, 0x54, 0x24, 0x10,                   // MOV      [RSP+10],RDX
+            0x55, 0x56, 0x57,                               // PUSH     RBP,RSI,RDI
+            0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // PUSH     R12-R15
+            0x48, 0x8b, 0xec,                               // MOV      RBP,RSP
+            0x48, 0x83, 0xec, _,                            // SUB      RSP,<frame size>
+            0x49, 0x8b, 0xf8,                               // MOV      RDI,R8
+            0x4c, 0x8b, 0xea                                // MOV      R13,RDX
         ];
         #[rustfmt::skip]
         let drag_pattern = generate_aob_pattern![
-            0x40, 0x53,                                     // PUSH RBX
-            0x48, 0x83, 0xec, 0x20,                         // SUB RSP,20
-            0x80, 0x79, 0x1e, 0x00,                         // CMP byte ptr [RCX+1E],0
-            0x48, 0x8b, 0xd9,                               // MOV RBX,RCX
+            0x40, 0x53,                                     // PUSH     RBX
+            0x48, 0x83, 0xec, 0x20,                         // SUB      RSP,20
+            0x80, 0x79, 0x1e, 0x00,                         // CMP      byte ptr [RCX+1E],0
+            0x48, 0x8b, 0xd9,                               // MOV      RBX,RCX
             0x0f, 0x84, _, _, _, _,                         // JE
-            0x48, 0x89, 0x7c, 0x24, 0x30,                   // MOV [RSP+30],RDI
-            0x48, 0x8b, 0xb9, 0x90, 0x00, 0x00, 0x00,       // MOV RDI,[RCX+90]
-            0x48, 0x85, 0xff,                               // TEST RDI,RDI
-            0x0f, 0x84, _, _, _, _,                         // JE
-            0xf3, 0x0f, 0x10, 0x4c, 0x24, 0x50,             // MOVSS XMM1,[RSP+50]
-            0x0f, 0x28, 0xd3,                               // MOVAPS XMM2,XMM3
-            0xf3, 0x0f, 0x58, 0x91, 0x80, 0x00, 0x00, 0x00  // ADDSS XMM2,[RCX+80]
+            0x48, 0x89, 0x7c, 0x24, 0x30,                   // MOV      [RSP+30],RDI
+            0x48, 0x8b, 0xb9, 0x90, 0x00, 0x00, 0x00,       // MOV      RDI,[RCX+90]
+            0x48, 0x85, 0xff                                // TEST     RDI,RDI
         ];
 
         // Keep the original size unlock available if a version changes either grid AOB.
+        let designer_address = builder.region.scan_aob_single(&designer_pattern)
+            .context("Error finding microcontroller designer update function")?;
+        let drag_address = builder.region.scan_aob_single(&drag_pattern)
+            .context("Error finding microcontroller node drag function")?;
+
         let mut designer_detour = None;
         let mut drag_detour = None;
-        if let (Ok(designer_address), Ok(drag_address)) = (
-            builder.region.scan_aob_single(&designer_pattern),
-            builder.region.scan_aob_single(&drag_pattern),
-        ) {
-            unsafe {
-                if let (Ok(mut designer), Ok(mut drag)) = (
-                    GenericDetour::new(std::mem::transmute::<usize, DesignerUpdateFn>(designer_address), designer_update_hook),
-                    GenericDetour::new(std::mem::transmute::<usize, NodeDragFn>(drag_address), node_drag_hook),
-                ) {
-                    DESIGNER_UPDATE_FN = Some(std::mem::transmute::<&(), DesignerUpdateFn>(designer.trampoline()));
-                    NODE_DRAG_FN = Some(std::mem::transmute::<&(), NodeDragFn>(drag.trampoline()));
-                    if designer.enable().is_ok() {
-                        if drag.enable().is_ok() {
-                            designer_detour = Some(designer);
-                            drag_detour = Some(drag);
-                        } else {
-                            let _ = designer.disable();
-                            DESIGNER_UPDATE_FN = None;
-                            NODE_DRAG_FN = None;
-                        }
+
+        unsafe {
+            if let (Ok(mut designer), Ok(mut drag)) = (
+                GenericDetour::new(
+                    std::mem::transmute::<usize, DesignerUpdateFn>(designer_address),
+                    designer_update_hook,
+                ),
+                GenericDetour::new(
+                    std::mem::transmute::<usize, NodeDragFn>(drag_address),
+                    node_drag_hook,
+                ),
+            ) {
+                DESIGNER_UPDATE_FN = Some(std::mem::transmute::<&(), DesignerUpdateFn>(designer.trampoline()));
+                NODE_DRAG_FN = Some(std::mem::transmute::<&(), NodeDragFn>(drag.trampoline()));
+
+                if designer.enable().is_ok() {
+                    if drag.enable().is_ok() {
+                        designer_detour = Some(designer);
+                        drag_detour = Some(drag);
                     } else {
+                        let _ = designer.disable();
                         DESIGNER_UPDATE_FN = None;
                         NODE_DRAG_FN = None;
                     }
+                } else {
+                    DESIGNER_UPDATE_FN = None;
+                    NODE_DRAG_FN = None;
                 }
             }
         }
