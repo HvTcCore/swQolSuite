@@ -19,7 +19,7 @@ path = "src/main.rs"
 opt-level = 1
 
 [dependencies]
-hudhook = { version = "0.7.1", default-features = false, features = ["opengl3", "inject"] }
+hudhook = { path = "vendor/hudhook", default-features = false, features = ["opengl3", "inject"] }
 anyhow = "1.0.86"
 memory-rs = "0.2.6"
 atomic_float = "1.0.0"

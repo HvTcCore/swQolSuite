@@ -9,11 +9,18 @@
 //! Differences from the original SWRIPE (for stability / clean ejection):
 //! - The target instruction is found with an AOB, not a hard-coded RVA.
 //! - The exception handler is lock-free (atomics only) — no mutex/alloc inside it.
-//! - The VEH **and** the breakpoint are removed when the toggle is turned off and in
-//!   `uninit()`, before the DLL unloads (the original left the VEH registered, which
-//!   crashed the game after eject as soon as a property write happened).
+//! - The breakpoint is installed only on the editor/render thread, not every process
+//!   thread, and an unused debug-register slot is selected without clobbering others.
+//! - Context changes run on a worker thread; the render callback never waits for it.
+//! - Applied values are pinned against unchanged game-slider writes, released on slider movement.
+//! - The VEH and breakpoint are removed during `uninit()`, before the DLL unloads.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    mpsc::{self, Receiver, Sender},
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use hudhook::imgui::{Key, Ui};
@@ -23,11 +30,11 @@ use winapi::ctypes::c_void;
 use winapi::shared::minwindef::DWORD;
 use winapi::um::errhandlingapi::{AddVectoredExceptionHandler, RemoveVectoredExceptionHandler};
 use winapi::um::handleapi::CloseHandle;
-use winapi::um::processthreadsapi::{GetThreadContext, OpenThread, SetThreadContext};
-use winapi::um::sysinfoapi::GetTickCount64;
-use winapi::um::tlhelp32::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+use winapi::um::processthreadsapi::{
+    GetCurrentThreadId, GetExitCodeThread, GetThreadContext, OpenThread, ResumeThread,
+    SetThreadContext, SuspendThread,
 };
+use winapi::um::sysinfoapi::GetTickCount64;
 use winapi::um::winnt::{CONTEXT, CONTEXT_DEBUG_REGISTERS, EXCEPTION_POINTERS};
 
 use super::{Defaults, MemoryRegionExt, Tweak, TweakConfig};
@@ -39,16 +46,27 @@ const BURST_MS: u64 = 25;
 const EXCEPTION_SINGLE_STEP: DWORD = 0x8000_0004;
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+const STILL_ACTIVE: DWORD = 259;
+const NO_BP_SLOT: u32 = 4;
+
+// THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION.
+const THREAD_ACCESS: DWORD = 0x0002 | 0x0008 | 0x0010 | 0x0040;
 
 const DEFAULTS: Defaults<bool> = Defaults::new(false, false);
 
 // ---- shared state (all lock-free so the exception handler is safe) ----
 static TARGET: AtomicUsize = AtomicUsize::new(0); // address of the watched movss
-static ENABLED: AtomicBool = AtomicBool::new(false); // feature on (VEH registered)
-static CAPTURE: AtomicBool = AtomicBool::new(false); // capturing addresses (BP set)
+static ENABLED: AtomicBool = AtomicBool::new(false); // feature enabled
+static CAPTURE: AtomicBool = AtomicBool::new(false); // capture property addresses
 static BLOCK_WRITES: AtomicBool = AtomicBool::new(false);
 static BP_SET: AtomicBool = AtomicBool::new(false);
+static BP_ERROR: AtomicBool = AtomicBool::new(false);
+static BP_SLOT: AtomicU32 = AtomicU32::new(NO_BP_SLOT);
+static BP_THREAD_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static BP_ORIGINAL_ADDR: AtomicU64 = AtomicU64::new(0);
+static BP_ORIGINAL_DR7: AtomicU64 = AtomicU64::new(0);
 static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static VEH_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static SERIAL: AtomicU32 = AtomicU32::new(0); // bumped on any capture change
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
 #[allow(clippy::declare_interior_mutable_const)]
@@ -60,6 +78,21 @@ static PROP_ADDRS: [AtomicUsize; MAX_PROPS] = [
     AtomicUsize::new(0),
 ];
 
+// Pin info stores its state in the upper 32 bits and the slider's last value below.
+// 0 = unused, 1 = waiting for the slider's value, 2 = pinned.
+const PIN_PENDING: u64 = 1u64 << 32;
+const PIN_ACTIVE: u64 = 2u64 << 32;
+#[allow(clippy::declare_interior_mutable_const)]
+static PIN_INFO: [AtomicU64; MAX_PROPS] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0),
+];
+#[allow(clippy::declare_interior_mutable_const)]
+static PIN_VALUE: [AtomicU32; MAX_PROPS] = [
+    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(0), AtomicU32::new(0),
+];
+
 const PROP_NAMES: [&str; MAX_PROPS] = [
     "Stiffness / Rotor Size / Burn Rate / Grip",
     "Damping / Fuel Amount / Radius",
@@ -69,20 +102,40 @@ const PROP_NAMES: [&str; MAX_PROPS] = [
 ];
 
 // ---- exception handler (runs on a game thread; must stay lock-free) ----
+struct ActiveHandlerGuard;
+
+impl Drop for ActiveHandlerGuard {
+    fn drop(&mut self) {
+        VEH_ACTIVE.fetch_sub(1, Ordering::Release);
+    }
+}
+
 unsafe extern "system" fn exception_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    VEH_ACTIVE.fetch_add(1, Ordering::AcqRel);
+    let _active = ActiveHandlerGuard;
+
     let info = &*info;
-    if (*info.ExceptionRecord).ExceptionCode != EXCEPTION_SINGLE_STEP {
+    if info.ExceptionRecord.is_null()
+        || info.ContextRecord.is_null()
+        || (*info.ExceptionRecord).ExceptionCode != EXCEPTION_SINGLE_STEP
+    {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
     let ctx = &mut *info.ContextRecord;
-    let target = TARGET.load(Ordering::Relaxed) as u64;
-    if target == 0 || ctx.Rip != target {
-        // Spurious single step (shouldn't happen for our execute breakpoint).
-        return EXCEPTION_CONTINUE_EXECUTION;
+    if !BP_SET.load(Ordering::Acquire) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let slot = BP_SLOT.load(Ordering::Relaxed);
+    if slot >= NO_BP_SLOT
+        || TARGET.load(Ordering::Relaxed) as u64 != ctx.Rip
+        || ctx.Dr6 & (1u64 << slot) == 0
+    {
+        // Do not swallow single-step exceptions owned by a debugger or another tool.
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
     let prop = ctx.Rax as usize;
@@ -95,6 +148,9 @@ unsafe extern "system" fn exception_handler(info: *mut EXCEPTION_POINTERS) -> i3
             if last != 0 && now.saturating_sub(last) > BURST_MS {
                 for a in &PROP_ADDRS {
                     a.store(0, Ordering::Relaxed);
+                }
+                for pin in &PIN_INFO {
+                    pin.store(0, Ordering::Relaxed);
                 }
                 SERIAL.fetch_add(1, Ordering::Relaxed);
             }
@@ -109,91 +165,262 @@ unsafe extern "system" fn exception_handler(info: *mut EXCEPTION_POINTERS) -> i3
         }
     }
 
+    // Keep an applied value while the game keeps submitting the same slider value.
+    // The first write after Apply records the slider's current value; a later change
+    // releases this property's pin so the slider remains usable.
+    if prop != 0 {
+        for i in 0..MAX_PROPS {
+            if PROP_ADDRS[i].load(Ordering::Relaxed) != prop {
+                continue;
+            }
+
+            let xmm2 = &mut ctx.u.FltSave_mut().XmmRegisters[2].Low;
+            let pin = PIN_INFO[i].load(Ordering::Acquire);
+            match pin >> 32 {
+                1 => {
+                    PIN_INFO[i].store(PIN_ACTIVE | u64::from(*xmm2 as u32), Ordering::Release);
+                    let value = PIN_VALUE[i].load(Ordering::Relaxed);
+                    *xmm2 = (*xmm2 & !u64::from(u32::MAX)) | u64::from(value);
+                }
+                2 if pin as u32 == *xmm2 as u32 => {
+                    let value = PIN_VALUE[i].load(Ordering::Relaxed);
+                    *xmm2 = (*xmm2 & !u64::from(u32::MAX)) | u64::from(value);
+                }
+                2 => PIN_INFO[i].store(0, Ordering::Release),
+                _ => {}
+            }
+            break;
+        }
+    }
+
+    // Clear only our DR6 status bit. RF prevents this instruction from immediately
+    // retriggering our execution breakpoint when the exception handler returns.
+    ctx.Dr6 &= !(1u64 << slot);
     if BLOCK_WRITES.load(Ordering::Relaxed) {
         ctx.Rip += 4; // skip the 4-byte `movss [rax],xmm2`
     }
-    ctx.EFlags |= 0x1_0000; // resume flag: run one instruction without re-triggering
+    ctx.EFlags |= 0x1_0000;
     EXCEPTION_CONTINUE_EXECUTION
 }
 
 // ---- hardware breakpoint management ----
-unsafe fn for_each_thread(mut f: impl FnMut(*mut c_void)) {
-    let pid = std::process::id();
-    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if snap as isize == -1 {
-        return;
+#[derive(Debug)]
+enum BreakpointCommand {
+    Arm(u32),
+    Disarm,
+    Stop,
+}
+
+unsafe fn with_suspended_context(
+    thread: *mut c_void,
+    update: impl FnOnce(&mut CONTEXT) -> bool,
+) -> bool {
+    if SuspendThread(thread) == u32::MAX {
+        return false;
     }
-    let mut te: THREADENTRY32 = std::mem::zeroed();
-    te.dwSize = std::mem::size_of::<THREADENTRY32>() as DWORD;
-    if Thread32First(snap, &mut te) != 0 {
-        loop {
-            if te.th32OwnerProcessID == pid {
-                // THREAD_GET/SET_CONTEXT | QUERY | SUSPEND_RESUME
-                let thread = OpenThread(0x0010 | 0x0008 | 0x0002 | 0x0004, 0, te.th32ThreadID);
-                if !thread.is_null() {
-                    f(thread);
-                    CloseHandle(thread);
+    let mut ctx: CONTEXT = std::mem::zeroed();
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    let ok = GetThreadContext(thread, &mut ctx) != 0 && update(&mut ctx);
+    ResumeThread(thread);
+    ok
+}
+
+fn dr_address(ctx: &CONTEXT, slot: u32) -> u64 {
+    match slot {
+        0 => ctx.Dr0,
+        1 => ctx.Dr1,
+        2 => ctx.Dr2,
+        _ => ctx.Dr3,
+    }
+}
+
+fn set_dr_address(ctx: &mut CONTEXT, slot: u32, address: u64) {
+    match slot {
+        0 => ctx.Dr0 = address,
+        1 => ctx.Dr1 = address,
+        2 => ctx.Dr2 = address,
+        _ => ctx.Dr3 = address,
+    }
+}
+
+fn slot_mask(slot: u32) -> u64 {
+    (0x3u64 << (slot * 2)) | (0xFu64 << (16 + slot * 4))
+}
+
+unsafe fn install_breakpoint(thread_id: u32) -> bool {
+    let target = TARGET.load(Ordering::Relaxed);
+    if target == 0 || thread_id == 0 || BP_SET.load(Ordering::Acquire) {
+        return false;
+    }
+    let thread = OpenThread(THREAD_ACCESS, 0, thread_id);
+    if thread.is_null() {
+        return false;
+    }
+
+    let ok = with_suspended_context(thread, |ctx| {
+        let Some(slot) = (0u32..4).find(|&slot| ctx.Dr7 & (0x3u64 << (slot * 2)) == 0) else {
+            return false;
+        };
+        let original_addr = dr_address(ctx, slot);
+        let mask = slot_mask(slot);
+        let original_dr7 = ctx.Dr7 & mask;
+        set_dr_address(ctx, slot, target as u64);
+        ctx.Dr7 = (ctx.Dr7 & !mask) | (1u64 << (slot * 2));
+        ctx.Dr6 &= !(1u64 << slot);
+        if SetThreadContext(thread, ctx) == 0 {
+            return false;
+        }
+
+        // Publish the handler metadata before the game thread is resumed.
+        BP_ORIGINAL_ADDR.store(original_addr, Ordering::Relaxed);
+        BP_ORIGINAL_DR7.store(original_dr7, Ordering::Relaxed);
+        BP_SLOT.store(slot, Ordering::Relaxed);
+        BP_THREAD_HANDLE.store(thread as usize, Ordering::Relaxed);
+        BP_SET.store(true, Ordering::Release);
+        true
+    });
+    if !ok {
+        CloseHandle(thread);
+    }
+    ok
+}
+
+unsafe fn clear_breakpoint() -> bool {
+    if !BP_SET.load(Ordering::Acquire) {
+        return true;
+    }
+    let thread = BP_THREAD_HANDLE.load(Ordering::Relaxed) as *mut c_void;
+    if thread.is_null() {
+        BP_SET.store(false, Ordering::Release);
+        BP_SLOT.store(NO_BP_SLOT, Ordering::Relaxed);
+        return true;
+    }
+
+    let ok = with_suspended_context(thread, |ctx| {
+        let slot = BP_SLOT.load(Ordering::Relaxed);
+        if slot < NO_BP_SLOT {
+            let ours = dr_address(ctx, slot) == TARGET.load(Ordering::Relaxed) as u64
+                && ctx.Dr7 & (1u64 << (slot * 2)) != 0;
+            if ours {
+                set_dr_address(ctx, slot, BP_ORIGINAL_ADDR.load(Ordering::Relaxed));
+                let mask = slot_mask(slot);
+                ctx.Dr7 = (ctx.Dr7 & !mask) | BP_ORIGINAL_DR7.load(Ordering::Relaxed);
+                ctx.Dr6 &= !(1u64 << slot);
+                if SetThreadContext(thread, ctx) == 0 {
+                    return false;
                 }
             }
-            if Thread32Next(snap, &mut te) == 0 {
+        }
+        BP_SET.store(false, Ordering::Release);
+        BP_SLOT.store(NO_BP_SLOT, Ordering::Relaxed);
+        BP_THREAD_HANDLE.store(0, Ordering::Relaxed);
+        true
+    });
+
+    if ok {
+        CloseHandle(thread);
+        return true;
+    }
+
+    let mut exit_code: DWORD = 0;
+    if GetExitCodeThread(thread, &mut exit_code) != 0 && exit_code != STILL_ACTIVE {
+        BP_SET.store(false, Ordering::Release);
+        BP_SLOT.store(NO_BP_SLOT, Ordering::Relaxed);
+        BP_THREAD_HANDLE.store(0, Ordering::Relaxed);
+        CloseHandle(thread);
+        return true;
+    }
+    false
+}
+
+unsafe fn remove_veh() -> bool {
+    let handle = VEH_HANDLE.load(Ordering::Relaxed);
+    if handle == 0 {
+        return true;
+    }
+    if RemoveVectoredExceptionHandler(handle as *mut c_void) == 0 {
+        return false;
+    }
+    VEH_HANDLE.store(0, Ordering::Relaxed);
+    true
+}
+
+fn breakpoint_worker(rx: Receiver<BreakpointCommand>) {
+    while let Ok(command) = rx.recv() {
+        match command {
+            BreakpointCommand::Arm(thread_id) => {
+                if ENABLED.load(Ordering::Acquire)
+                    && VEH_HANDLE.load(Ordering::Relaxed) != 0
+                    && !BP_SET.load(Ordering::Acquire)
+                {
+                    BP_ERROR.store(false, Ordering::Relaxed);
+                    if !unsafe { install_breakpoint(thread_id) } {
+                        BP_ERROR.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            BreakpointCommand::Disarm => {
+                if !ENABLED.load(Ordering::Acquire)
+                    && BP_SET.load(Ordering::Acquire)
+                    && !unsafe { clear_breakpoint() }
+                {
+                    // Keep the VEH registered while the breakpoint might still exist.
+                    // Ejection performs a retrying cleanup before unloading the DLL.
+                    BP_ERROR.store(true, Ordering::Relaxed);
+                }
+            }
+            BreakpointCommand::Stop => {
+                ENABLED.store(false, Ordering::Release);
+                CAPTURE.store(false, Ordering::Relaxed);
+                BLOCK_WRITES.store(false, Ordering::Relaxed);
+
+                while BP_SET.load(Ordering::Acquire) && !unsafe { clear_breakpoint() } {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // Let an exception already in flight finish before removing the handler.
+                thread::sleep(Duration::from_millis(2));
+                while VEH_ACTIVE.load(Ordering::Acquire) != 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                while VEH_HANDLE.load(Ordering::Relaxed) != 0 && !unsafe { remove_veh() } {
+                    thread::sleep(Duration::from_millis(5));
+                }
                 break;
             }
         }
-    }
-    CloseHandle(snap);
-}
-
-unsafe fn set_breakpoint(addr: usize) {
-    for_each_thread(|thread| {
-        let mut ctx: CONTEXT = std::mem::zeroed();
-        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if GetThreadContext(thread, &mut ctx) != 0 {
-            ctx.Dr0 = addr as u64;
-            ctx.Dr7 = 1; // enable local exec breakpoint #0
-            SetThreadContext(thread, &ctx);
-        }
-    });
-}
-
-unsafe fn clear_breakpoint() {
-    for_each_thread(|thread| {
-        let mut ctx: CONTEXT = std::mem::zeroed();
-        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if GetThreadContext(thread, &mut ctx) != 0 {
-            ctx.Dr0 = 0;
-            ctx.Dr7 = 0;
-            SetThreadContext(thread, &ctx);
-        }
-    });
-}
-
-unsafe fn set_capture(on: bool) {
-    CAPTURE.store(on, Ordering::Relaxed);
-    if on && !BP_SET.load(Ordering::Relaxed) {
-        set_breakpoint(TARGET.load(Ordering::Relaxed));
-        BP_SET.store(true, Ordering::Relaxed);
-    } else if !on && BP_SET.load(Ordering::Relaxed) {
-        clear_breakpoint();
-        BP_SET.store(false, Ordering::Relaxed);
     }
 }
 
 unsafe fn enable_feature() {
     if VEH_HANDLE.load(Ordering::Relaxed) == 0 {
-        let h = AddVectoredExceptionHandler(1, Some(exception_handler));
-        VEH_HANDLE.store(h as usize, Ordering::Relaxed);
+        let handle = AddVectoredExceptionHandler(1, Some(exception_handler));
+        if handle.is_null() {
+            BP_ERROR.store(true, Ordering::Relaxed);
+            return;
+        }
+        VEH_HANDLE.store(handle as usize, Ordering::Relaxed);
     }
-    ENABLED.store(true, Ordering::Relaxed);
+    BP_ERROR.store(false, Ordering::Relaxed);
+    CAPTURE.store(false, Ordering::Relaxed);
+    ENABLED.store(true, Ordering::Release);
+}
+
+fn clear_captured_properties_inner() {
+    for addr in &PROP_ADDRS {
+        addr.store(0, Ordering::Release);
+    }
+    for pin in &PIN_INFO {
+        pin.store(0, Ordering::Release);
+    }
+    LAST_MS.store(0, Ordering::Release);
+    SERIAL.fetch_add(1, Ordering::AcqRel);
 }
 
 unsafe fn disable_feature() {
-    ENABLED.store(false, Ordering::Relaxed);
-    set_capture(false);
+    ENABLED.store(false, Ordering::Release);
+    CAPTURE.store(false, Ordering::Relaxed);
     BLOCK_WRITES.store(false, Ordering::Relaxed);
-    let h = VEH_HANDLE.swap(0, Ordering::Relaxed);
-    if h != 0 {
-        RemoveVectoredExceptionHandler(h as *mut c_void);
-    }
+    clear_captured_properties_inner();
 }
 
 pub struct PropertyEditorTweak {
@@ -202,6 +429,9 @@ pub struct PropertyEditorTweak {
     read_on_select: bool,
     instant_update: bool,
     show_debug: bool,
+    worker_tx: Sender<BreakpointCommand>,
+    worker: Option<JoinHandle<()>>,
+    worker_requested: bool,
 }
 
 impl PropertyEditorTweak {
@@ -209,8 +439,11 @@ impl PropertyEditorTweak {
         for i in 0..MAX_PROPS {
             let a = PROP_ADDRS[i].load(Ordering::Relaxed);
             if a != 0 {
+                let value = self.values[i].to_bits();
+                PIN_VALUE[i].store(value, Ordering::Relaxed);
+                PIN_INFO[i].store(PIN_PENDING, Ordering::Release);
                 unsafe {
-                    *(a as *mut f32) = self.values[i];
+                    *(a as *mut f32) = f32::from_bits(value);
                 }
             }
         }
@@ -260,32 +493,69 @@ impl Tweak for PropertyEditorTweak {
             })
             .build()?;
 
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("swqol-swripe-breakpoint".to_owned())
+            .spawn(move || breakpoint_worker(worker_rx))
+            .context("Error starting SWRIPE breakpoint worker")?;
+
         Ok(Self {
             values: [1.0; MAX_PROPS],
             last_serial: 0,
             read_on_select: true,
             instant_update: false,
             show_debug: false,
+            worker_tx,
+            worker: Some(worker),
+            worker_requested: false,
         })
     }
 
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, ui: &Ui) -> anyhow::Result<()> {
-        if !ENABLED.load(Ordering::Relaxed) {
+        if !ENABLED.load(Ordering::Acquire) {
+            if self.worker_requested {
+                if self.worker_tx.send(BreakpointCommand::Disarm).is_err() {
+                    BP_ERROR.store(true, Ordering::Relaxed);
+                }
+                self.worker_requested = false;
+            }
+            if BP_ERROR.load(Ordering::Relaxed) {
+                ui.text_disabled("SWRIPE could not initialize its breakpoint. Toggle it off and on to retry.");
+            }
             return Ok(());
         }
 
-        // F2 toggles capture (matches SWRIPE).
+        // Arm once per SWRIPE activation. The worker suspends this thread only for
+        // the short Get/SetThreadContext operation; the render callback never waits.
+        if !self.worker_requested {
+            let thread_id = unsafe { GetCurrentThreadId() };
+            if self.worker_tx.send(BreakpointCommand::Arm(thread_id)).is_ok() {
+                self.worker_requested = true;
+            } else {
+                BP_ERROR.store(true, Ordering::Relaxed);
+            }
+        }
+
+        // F3 only changes an atomic flag.
         if ui.is_key_pressed_no_repeat(Key::F3) {
-            unsafe { set_capture(!CAPTURE.load(Ordering::Relaxed)) };
+            CAPTURE.store(!CAPTURE.load(Ordering::Relaxed), Ordering::Relaxed);
         }
 
         let mut capture = CAPTURE.load(Ordering::Relaxed);
         if ui.checkbox("Capture Mode (F3)", &mut capture) {
-            unsafe { set_capture(capture) };
+            CAPTURE.store(capture, Ordering::Relaxed);
         }
         if ui.is_item_hovered() {
             ui.tooltip_text("Select a component to capture its property addresses.");
+        }
+
+        if !BP_SET.load(Ordering::Acquire) {
+            if BP_ERROR.load(Ordering::Relaxed) {
+                ui.text_disabled("Breakpoint setup failed (no free debug slot or thread context unavailable).");
+            } else {
+                ui.text_disabled("Preparing SWRIPE on the editor thread...");
+            }
         }
 
         let mut block = BLOCK_WRITES.load(Ordering::Relaxed);
@@ -346,9 +616,9 @@ impl Tweak for PropertyEditorTweak {
         ui.separator();
 
         ui.text_disabled(
-            "Deselect the block before Apply,\n\
-             or it may not stick.\n\
-             (or use \"Prevent property writes\")",
+            "Apply keeps the property value while\n\
+             the game slider is unchanged.\n\
+             Reopen selector to see changes",
         );
 
         if ui.button("Apply") {
@@ -356,10 +626,7 @@ impl Tweak for PropertyEditorTweak {
         }
         ui.same_line();
         if ui.button("Clear") {
-            for a in &PROP_ADDRS {
-                a.store(0, Ordering::Relaxed);
-            }
-            LAST_MS.store(0, Ordering::Relaxed);
+            clear_captured_properties_inner();
             self.last_serial = 0;
         }
 
@@ -377,8 +644,17 @@ impl Tweak for PropertyEditorTweak {
     }
 
     fn uninit(&mut self) -> anyhow::Result<()> {
-        // Remove the breakpoint and the exception handler before the DLL unloads.
+        // The worker removes the thread-local breakpoint first and the VEH second.
+        // Join before returning so no code from this DLL can run after it is unloaded.
         unsafe { disable_feature() };
+        self.worker_tx
+            .send(BreakpointCommand::Stop)
+            .context("SWRIPE breakpoint worker stopped unexpectedly")?;
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("SWRIPE breakpoint worker panicked"))?;
+        }
         Ok(())
     }
 }

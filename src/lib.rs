@@ -7,6 +7,7 @@ pub mod tweaks;
 pub mod types;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use figment::providers::{Format, Toml};
 use figment::Figment;
@@ -32,6 +33,9 @@ use tweaks::transform_edit::TransformEditTweak;
 use tweaks::{Tweak, TweakConfig, TweakWrapper};
 use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+
+// Prevent re-entrant eject requests while cleanup and hook draining are in progress.
+static EJECTING: AtomicBool = AtomicBool::new(false);
 
 #[allow(clippy::missing_safety_doc)]
 #[allow(non_snake_case)]
@@ -162,19 +166,40 @@ impl MainHud {
     }
 
     fn uninit(&mut self) {
+        if EJECTING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
         let mut ok = true;
 
-        let map = std::mem::take(&mut self.tweaks);
-
-        for (mut tw, _) in map {
+        // Restore custom tweak state first. Keep wrappers alive: their settings
+        // own detours and trampolines until hudhook has completed its drain.
+        for (tw, _) in &mut self.tweaks {
             if let Err(e) = tw.uninit() {
                 self.errors.entry(tw.title().to_owned()).or_default().push(e);
                 ok = false;
             }
         }
 
+        // Disable setting-owned injections and detours without dropping them.
+        for (tw, _) in &mut self.tweaks {
+            if let Err(e) = tw.reset_to_vanilla() {
+                self.errors.entry(tw.title().to_owned()).or_default().push(e);
+                ok = false;
+            }
+        }
+
         if ok {
-            eject();
+            // Drain calls into game-thread detours/injections before hudhook starts
+            // disabling its render hook and performing its own trampoline drain.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                eject();
+            });
+        } else {
+            // Do not unload after a failed cleanup; surface the error and allow retry.
+            EJECTING.store(false, Ordering::Release);
+            self.show = true;
         }
     }
 }
@@ -190,6 +215,9 @@ impl ImguiRenderLoop for MainHud {
 
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, ui: &mut Ui) {
+        if EJECTING.load(Ordering::Acquire) {
+            return;
+        }
         if ui.is_key_pressed_no_repeat(Key::GraveAccent) {
             self.show = !self.show;
         }
@@ -243,6 +271,7 @@ impl ImguiRenderLoop for MainHud {
         //     .build(|| {});
         // bg_color.end();
 
+        let mut do_eject = false;
         ui.window("swQolSuite")
             .no_nav()
             .always_auto_resize(true)
@@ -252,7 +281,7 @@ impl ImguiRenderLoop for MainHud {
                 ui.text(&self.version_string);
                 ui.text("[~] Visibility");
                 if ui.button("Eject") {
-                    self.uninit();
+                    do_eject = true;
                 }
             });
 
@@ -359,10 +388,17 @@ impl ImguiRenderLoop for MainHud {
                     }
                 });
         }
+
+        if do_eject {
+            self.uninit();
+        }
     }
 
     fn message_filter(&self, io: &Io) -> MessageFilter {
-        if self.show && (io.want_capture_keyboard || io.want_capture_mouse) {
+        if !EJECTING.load(Ordering::Acquire)
+            && self.show
+            && (io.want_capture_keyboard || io.want_capture_mouse)
+        {
             return MessageFilter::InputKeyboard | MessageFilter::InputMouse;
         }
 

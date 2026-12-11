@@ -20,10 +20,11 @@ use super::{Defaults, InjectAt, MemoryRegionExt, Tweak, TweakConfig};
 
 const EDIT_TRANSFORM_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
 const SHIFT_COPY_TRANSFORM_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
-const CTRL_CLICK_EDIT_DEFAULTS: Defaults<bool> = Defaults::new(false, false);
+/* const CTRL_CLICK_EDIT_DEFAULTS: Defaults<bool> = Defaults::new(false, false); */ //Disabled due to critically unstable. Tag: TransformCapture
 
 type UpdateQuaternionFn = extern "fastcall" fn(*mut Transform);
-type EditorDestructorFn = extern "fastcall" fn(*mut GameStateEditor, *mut ());
+// Scalar deleting destructor signature used by the game's x64 ABI.
+type EditorDestructorFn = extern "system" fn(usize, u32) -> usize;
 type SetPlacingComponentFn = extern "fastcall" fn(*mut GameStateEditor, *mut ());
 type RebuildBodyMeshesFn = extern "fastcall" fn(*mut (), *mut (), u8);
 
@@ -39,7 +40,7 @@ static LAST_REBUILD_ARGS: Mutex<Option<(usize, usize, u8)>> = Mutex::new(None);
 static REFRESH_BODY_MESHES: AtomicBool = AtomicBool::new(false);
 static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
 static SHIFT_COPY_ENABLED: AtomicBool = AtomicBool::new(SHIFT_COPY_TRANSFORM_DEFAULTS.default);
-static CTRL_CLICK_EDIT_ENABLED: AtomicBool = AtomicBool::new(CTRL_CLICK_EDIT_DEFAULTS.default);
+/* static CTRL_CLICK_EDIT_ENABLED: AtomicBool = AtomicBool::new(CTRL_CLICK_EDIT_DEFAULTS.default); */ //Disabled due to critically unstable. Tag: TransformCapture
 static FORCE_UPDATE_NEXT_TICK: AtomicBool = AtomicBool::new(false);
 static DISABLE_NEXT_TICK: AtomicBool = AtomicBool::new(false);
 
@@ -182,35 +183,41 @@ impl Tweak for TransformEditTweak {
 
         let editor_destructor_detour = unsafe {
             #[no_mangle]
-            extern "fastcall" fn editor_destructor_hook(
-                editor: *mut GameStateEditor,
-                param_2: *mut (),
-            ) {
+            extern "system" fn editor_destructor_hook(editor: usize, flags: u32) -> usize {
                 unsafe {
                     TRANSFORM = None;
                     clear_capture();
                     clear_rebuild_args();
                     PENDING_APPLY.store(false, Ordering::Release);
+
                     let editor_destructor: EditorDestructorFn =
                         EDITOR_DESTRUCTOR_FN.unwrap_unchecked();
-                    editor_destructor(editor, param_2);
+                    let result = editor_destructor(editor, flags);
+
+                    // update_quaternion_hook may have run inside the original destructor.
+                    // Do not leave a pointer to the editor after its destruction.
+                    TRANSFORM = None;
+                    clear_capture();
                     clear_rebuild_args();
+                    PENDING_APPLY.store(false, Ordering::Release);
+
+                    result
                 }
             }
 
-            // vehicle editor destructor
+            // Scalar deleting destructor of c_game_state_vehicle_editor (Stormworks 1.15.28).
+            // Its final MOV EDX, 0x9D30 is the editor object's allocation size.
             #[rustfmt::skip]
-            #[allow(unused_parens)]
             let memory_pattern = generate_aob_pattern![
-                0x48, 0x89, 0x5c, 0x24, 0x08,         // MOV        qword ptr [RSP + local_res8],RBX
-                0x57,                                 // PUSH       RDI
-                0x48, 0x83, 0xec, 0x20,               // SUB        RSP,0x20
-                0x8b, 0xda,                           // MOV        EBX,param_2
-                0x48, 0x8b, 0xf9,                     // MOV        RDI,param_1
-                0xe8, _, _, _, _,                     // CALL       _
-                0xf6, 0xc3, 0x01,                     // TEST       BL,0x1
-                0x74, _,                              // JZ         _
-                0xba, 0xf8, 0x03, 0x00, 0x00          // MOV        param_2,0x03f0 on =>1.15.28
+                0x48, 0x89, 0x5c, 0x24, 0x08,         // MOV    [RSP+0x8],RBX
+                0x57,                                 // PUSH   RDI
+                0x48, 0x83, 0xec, 0x20,               // SUB    RSP,0x20
+                0x8b, 0xda,                           // MOV    EBX,EDX
+                0x48, 0x8b, 0xf9,                     // MOV    RDI,RCX
+                0xe8, _, _, _, _,                     // CALL   ~c_game_state_vehicle_editor
+                0xf6, 0xc3, 0x01,                     // TEST   BL,1
+                0x74, _,                              // JZ
+                0xba, 0x30, 0x9d, 0x00, 0x00          // MOV    EDX,0x9D30 (object size on 1.15.28)
             ];
             let editor_destructor_fn_addr = builder
                 .region
@@ -379,9 +386,9 @@ impl Tweak for TransformEditTweak {
             .disabled_when(|| !PLACEMENT_EDITING_ENABLED.load(Ordering::Acquire))
             .build()?;
 
-        builder
+/*         builder
             .toggle("Component Transform Capture (experimental)", CTRL_CLICK_EDIT_DEFAULTS)
-            .tooltip("If enabled, Ctrl+Click an installed component to capture its transform and edit it directly.\nRequires Placement Transform Editing to be enabled.\n[Experimental feature; may be unstable]")
+            .tooltip("If enabled, Ctrl+Click an installed component to capture its transform and edit it directly.\nRequires Placement Transform Editing to be enabled.\nSometimes it requies place/remove component (any) to fix realtime size update\n[Experimental&Risky, may be produce ghost components]")
             .config_key("ctrl_click_edits_transform")
             .on_value_changed(|enabled| {
                 CTRL_CLICK_EDIT_ENABLED.store(enabled, Ordering::Release);
@@ -390,7 +397,7 @@ impl Tweak for TransformEditTweak {
                 }
             })
             .disabled_when(|| !PLACEMENT_EDITING_ENABLED.load(Ordering::Acquire))
-            .build()?;
+            .build()?; */ //Disabled due to critically unstable. Tag: TransformCapture
 
         builder
             .toggle("Placement Transform Editing", EDIT_TRANSFORM_DEFAULTS)
@@ -425,6 +432,8 @@ impl Tweak for TransformEditTweak {
         clear_capture();
         clear_rebuild_args();
         PENDING_APPLY.store(false, Ordering::Release);
+        self.disable_quaternion_slerp_injection.remove_injection();
+        self.safety_check_inject.remove_injection();
 
         Ok(())
     }
@@ -703,14 +712,13 @@ extern "stdcall" fn hook_ctrl_click() {
             PENDING_MATRIX = (*component).matrix;
             PENDING_APPLY.store(true, Ordering::Release);
 
-            // Mirror/flip isn't in the matrix - it's encoded as which "flip_type"
-            // variant the block uses (component +0x58, which differs for a mirrored
-            // block). Copy that variant into the placement (editor.placing_flip_type)
-            // so the ghost/placement is flipped to match.
+            // Mirror/flip isn't in the matrix - it's encoded as which "flip_type" variant the block uses
+            // (component +0x58, which differs for a mirrored block). Copy that variant into the placement
+            // (editor.placing_flip_type) so the ghost/placement is flipped to match.
             (*editor).placing_flip_type = (*component).flip_type;
-        } else if CTRL_CLICK_EDIT_ENABLED.load(Ordering::Acquire) {
+        }/*  else if CTRL_CLICK_EDIT_ENABLED.load(Ordering::Acquire) {
             EDITED_COMPONENT.store(component, Ordering::Release);
-        }
+        } */ //Disabled due to critically unstable. Tag: TransformCapture
 
         // RCX (= the component, used by the next game instruction) is restored by the
         // injection after the call, so we don't touch the stack frame here.
