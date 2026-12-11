@@ -9,13 +9,13 @@ pub struct Transform {
 #[memory_layout::memory_layout]
 #[repr(C)]
 pub struct GameStateEditor {
-    #[field_offset(0x1420)]
+    #[field_offset(0x1460)]
     pub place_transform: Transform,
-    #[field_offset(0x1580)]
+    #[field_offset(0x15b8)]
     pub placing_flip_type: *mut (),
-    #[field_offset(0x1588)]
+    #[field_offset(0x15c0)]
     pub flip_parent: FlipParent,
-    #[field_offset(0x26f0)]
+    #[field_offset(0x2728)]
     pub dev_ui_visible: bool,
 }
 

@@ -1,0 +1,78 @@
+# Vendored copy of hudhook 0.7.1 (github.com/veeenu/hudhook), MIT.
+# Local so we can patch unapply() to drain between hook-disable and MinHook
+# uninitialize — see src/lib.rs (fixes the eject crash on continuously-
+# presenting DX12 games). Examples/tests/dev-deps stripped.
+[package]
+edition = "2021"
+name = "hudhook"
+version = "0.7.1"
+authors = ["Andrea Venuta <venutawebdesign@gmail.com>"]
+description = "A graphics API hook with dear imgui render loop (vendored + eject-drain patch)."
+license-file = "LICENSE"
+
+[dependencies.bitflags]
+version = "2.5.0"
+
+[dependencies.imgui]
+version = "0.12"
+
+[dependencies.memoffset]
+version = "0.9.0"
+
+[dependencies.once_cell]
+version = "1.18.0"
+default-features = false
+
+[dependencies.parking_lot]
+version = "0.12"
+
+[dependencies.tracing]
+version = "0.1"
+features = ["log"]
+default-features = false
+
+[dependencies.tracing-subscriber]
+version = "0.3"
+features = ["env-filter"]
+default-features = false
+
+[dependencies.windows]
+version = "0.54.0"
+features = [
+    "Foundation_Numerics",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Direct3D9",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies.cc]
+version = "1.0.72"
+
+[build-dependencies.gl_generator]
+version = "0.14.0"
+optional = true
+
+[features]
+default = ["dx9", "dx11", "dx12", "opengl3", "inject"]
+dx11 = []
+dx12 = []
+dx9 = []
+inject = []
+opengl3 = ["dep:gl_generator"]

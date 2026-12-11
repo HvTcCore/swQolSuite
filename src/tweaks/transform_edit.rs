@@ -19,7 +19,8 @@ const EDIT_TRANSFORM_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
 const SHIFT_COPY_TRANSFORM_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
 
 type UpdateQuaternionFn = extern "fastcall" fn(*mut Transform);
-type EditorDestructorFn = extern "fastcall" fn(*mut GameStateEditor, *mut ());
+// Scalar deleting destructor signature used by the game's x64 ABI.
+type EditorDestructorFn = extern "system" fn(usize, u32) -> usize;
 type SetPlacingComponentFn = extern "fastcall" fn(*mut GameStateEditor, *mut ());
 
 static mut UPDATE_QUATERNION_FN: Option<UpdateQuaternionFn> = None;
@@ -142,15 +143,22 @@ impl Tweak for TransformEditTweak {
 
         let editor_destructor_detour = unsafe {
             #[no_mangle]
-            extern "fastcall" fn editor_destructor_hook(
-                editor: *mut GameStateEditor,
-                param_2: *mut (),
-            ) {
+            extern "system" fn editor_destructor_hook(editor: usize, flags: u32) -> usize {
                 unsafe {
+                    // Clear the cached transform before the editor starts tearing down.
                     TRANSFORM = None;
+                    PENDING_APPLY.store(false, Ordering::Release);
+
                     let editor_destructor: EditorDestructorFn =
                         EDITOR_DESTRUCTOR_FN.unwrap_unchecked();
-                    editor_destructor(editor, param_2);
+                    let result = editor_destructor(editor, flags);
+
+                    // update_quaternion_hook may have run inside the original destructor.
+                    // Do not leave a pointer to the editor after its destruction.
+                    TRANSFORM = None;
+                    PENDING_APPLY.store(false, Ordering::Release);
+
+                    result
                 }
             }
 
@@ -166,7 +174,7 @@ impl Tweak for TransformEditTweak {
                 0xe8, _, _, _, _,                     // CALL       _
                 0xf6, 0xc3, 0x01,                     // TEST       BL,0x1
                 0x74, _,                              // JZ         _
-                0xba, 0xf8, 0x03, 0x00, 0x00          // MOV        param_2,0x03f0 on =>1.15.28
+                0xba, 0x30, 0x9d, 0x00, 0x00          // MOV        EDX, 0x9D30     (object size on 1.15.28)
             ];
             let editor_destructor_fn_addr = builder
                 .region
@@ -229,11 +237,11 @@ impl Tweak for TransformEditTweak {
 
         #[rustfmt::skip]
         let memory_pattern = generate_aob_pattern![
-            0x48, 0x8b, 0x51, 0x58,      // MOV        RDX,qword ptr [RCX + 0x58]  (component is in RCX now)
-            0x48, 0x8b, 0x12,            // MOV        RDX,qword ptr [RDX]
-            0x48, 0x8b, 0xce,            // MOV        RCX,RSI                      (RSI = editor)
-            0xe8, _, _, _, _,            // CALL       set_placing_component
-            0x48, 0x8b, 0x4d, 0x88       // MOV        RCX,qword ptr [RBP - 0x78]
+            0x48, 0x8b, 0x51, 0x58,     // MOV        RDX,qword ptr [RCX + 0x58]    (component is in RCX now)
+            0x48, 0x8b, 0x12,           // MOV        RDX,qword ptr [RDX]
+            0x48, 0x8b, 0xce,           // MOV        RCX,RSI                       (RSI = editor)
+            0xe8, _, _, _, _,           // CALL       set_placing_component
+            0x48, 0x8b, 0x4d, 0x88      // MOV        RCX,qword ptr [RBP - 0x78]
         ];
 
         #[rustfmt::skip]
@@ -302,6 +310,9 @@ impl Tweak for TransformEditTweak {
 
     fn uninit(&mut self) -> anyhow::Result<()> {
         self.reset_transform();
+        PENDING_APPLY.store(false, Ordering::Release);
+        self.disable_quaternion_slerp_injection.remove_injection();
+        self.safety_check_inject.remove_injection();
 
         Ok(())
     }
@@ -414,10 +425,10 @@ impl Tweak for TransformEditTweak {
                     (*tr).rotation_mat3i_prev = m;
                     self.check_orthonormal(&m);
                     // Refresh the quaternion so the placement ghost shows the copied
-                    // rotation/mirror (the ghost's orientation is driven by it). This
-                    // orthonormalises rotation_mat3f_cur, so for a non-orthonormal
-                    // (stretched/mirrored) matrix restore it from the int matrix
-                    // afterwards - exactly like update_quaternion_hook does.
+                    // rotation/mirror (the ghost's orientation is driven by it).
+                    // This orthonormalises rotation_mat3f_cur, so for a non-orthonormal 
+                    // stretched matrix restore it from the int matrix afterwards -
+                    // exactly like update_quaternion_hook does.
                     Self::force_update_quaternion();
                     if !is_orthonormal(&m) {
                         (*tr).rotation_mat3f_cur = m.map(|i| i as _);

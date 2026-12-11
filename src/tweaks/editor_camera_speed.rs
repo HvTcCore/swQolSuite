@@ -84,6 +84,11 @@ impl Tweak for EditorCameraSpeedTweak {
         })
     }
 
+    fn uninit(&mut self) -> anyhow::Result<()> {
+        self._speed_inject.remove_injection();
+        Ok(())
+    }
+
     fn render(&mut self, ui: &hudhook::imgui::Ui) -> anyhow::Result<()> {
         ui.set_next_item_width(100.0);
         ui.slider("Camera Base Speed", 0.1, 4.0, &mut self.base_speed);
