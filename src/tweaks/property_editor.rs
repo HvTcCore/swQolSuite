@@ -211,6 +211,12 @@ enum BreakpointCommand {
     Stop,
 }
 
+/// x64 `GetThreadContext`/`SetThreadContext` require a 16-byte aligned `CONTEXT`, but
+/// winapi's `CONTEXT` does not declare that alignment. On the stack it was only aligned
+/// by chance, so depending on the build the calls failed and no breakpoint was set.
+#[repr(C, align(16))]
+struct AlignedContext(CONTEXT);
+
 unsafe fn with_suspended_context(
     thread: *mut c_void,
     update: impl FnOnce(&mut CONTEXT) -> bool,
@@ -218,9 +224,10 @@ unsafe fn with_suspended_context(
     if SuspendThread(thread) == u32::MAX {
         return false;
     }
-    let mut ctx: CONTEXT = std::mem::zeroed();
+    let mut aligned = AlignedContext(std::mem::zeroed());
+    let ctx = &mut aligned.0;
     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    let ok = GetThreadContext(thread, &mut ctx) != 0 && update(&mut ctx);
+    let ok = GetThreadContext(thread, ctx) != 0 && update(ctx);
     ResumeThread(thread);
     ok
 }
