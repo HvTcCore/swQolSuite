@@ -459,7 +459,7 @@ macro_rules! hudhook {
             hmodule: ::hudhook::windows::Win32::Foundation::HINSTANCE,
             reason: u32,
             _: *mut ::std::ffi::c_void,
-        ) {
+        ) -> ::hudhook::windows::Win32::Foundation::BOOL {
             use ::hudhook::*;
 
             if reason == ::hudhook::windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH {
@@ -476,6 +476,8 @@ macro_rules! hudhook {
                     }
                 });
             }
+
+            ::hudhook::windows::Win32::Foundation::TRUE
         }
     };
 }
