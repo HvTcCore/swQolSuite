@@ -1,6 +1,6 @@
 [package]
 name = "swqols"
-version = "0.2.3-XG.3"
+version = "0.2.3-XG.4"
 repository = "https://github.com/HvTcCore/swQolSuite"
 authors = ["PieKing1215", "HvTcCore"]
 license = "MIT OR Apache-2.0"
@@ -21,6 +21,7 @@ opt-level = 1
 [dependencies]
 hudhook = { path = "vendor/hudhook", default-features = false, features = ["opengl3", "inject"] }
 anyhow = "1.0.86"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
 memory-rs = "0.2.6"
 atomic_float = "1.0.0"
 retour = { version = "0.4.0-alpha.3", features = ["static-detour"] }
